@@ -78,7 +78,11 @@ def check_ip_virustotal_uae(value=None, **kwargs):
     import urllib.parse
     import urllib.request
 
+    import phantom.rules as phantom
+
     TAG = "[VT-UAE]"
+
+    phantom.debug_print(f"{TAG} called with raw value={value!r}")
 
     VT_API_KEY = os.environ.get("VT_API_KEY", "")
     VT_REQUEST_DELAY_SECONDS = float(os.environ.get("VT_REQUEST_DELAY_SECONDS", "0") or 0)
@@ -150,21 +154,27 @@ def check_ip_virustotal_uae(value=None, **kwargs):
             if item and item not in values:
                 values.append(item)
 
+    phantom.debug_print(f"{TAG} parsed {len(values)} unique IP(s) from input: {values}")
+
     if not values:
+        phantom.debug_print(f"{TAG} no values parsed - returning early")
         outputs["detail"] = f"{TAG} No 'value' (IP address) provided."
         assert json.dumps(outputs)
         return outputs
 
     if not VT_API_KEY:
+        phantom.debug_print(f"{TAG} VT_API_KEY is not set - returning early")
         outputs["detail"] = f"{TAG} Not configured: VT_API_KEY is empty."
         assert json.dumps(outputs)
         return outputs
 
     def vt_lookup_country(ip_value):
         if VT_REQUEST_DELAY_SECONDS > 0:
+            phantom.debug_print(f"{TAG} sleeping {VT_REQUEST_DELAY_SECONDS}s before querying {ip_value}")
             time.sleep(VT_REQUEST_DELAY_SECONDS)
 
         url = VT_API_URL + urllib.parse.quote(ip_value, safe="")
+        phantom.debug_print(f"{TAG} GET {url}")
         request = urllib.request.Request(url, headers={"x-apikey": VT_API_KEY}, method="GET")
 
         context = ssl.create_default_context()
@@ -180,7 +190,10 @@ def check_ip_virustotal_uae(value=None, **kwargs):
             status_code = error.code
             body_text = error.read().decode("utf-8", errors="replace")
         except urllib.error.URLError as error:
+            phantom.debug_print(f"{TAG} {ip_value}: URLError - {error.reason}")
             return None, f"VirusTotal lookup failed: {error.reason}"
+
+        phantom.debug_print(f"{TAG} {ip_value}: HTTP {status_code}")
 
         if status_code == 429:
             return None, "VirusTotal rate limit hit (HTTP 429) - see VT_REQUEST_DELAY_SECONDS"
@@ -209,8 +222,12 @@ def check_ip_virustotal_uae(value=None, **kwargs):
             country, error = vt_lookup_country(ip_value)
         except Exception as lookup_error:
             country, error = None, f"Exception ({type(lookup_error).__name__}): {lookup_error}"
+            phantom.debug_print(f"{TAG} {ip_value}: unhandled exception during lookup - {error}")
+
+        phantom.debug_print(f"{TAG} {ip_value}: country={country!r} error={error!r}")
 
         if country in UAE_COUNTRY_CODES:
+            phantom.debug_print(f"{TAG} {ip_value}: classified UAE - added to uae_ip_list")
             uae_list.append(ip_value)
             continue
 
@@ -222,7 +239,12 @@ def check_ip_virustotal_uae(value=None, **kwargs):
         # default GEOIP_LOOKUP_FAILURE_ACTION="block") - the failure
         # is recorded in lookup_errors_json either way, so it's never
         # silent even though it doesn't hold up the block.
+        phantom.debug_print(f"{TAG} {ip_value}: classified non-UAE - added to blocking_ip_list")
         blocking_list.append(ip_value)
+
+    phantom.debug_print(
+        f"{TAG} done - uae={len(uae_list)} blocking={len(blocking_list)} errors={len(lookup_errors)}"
+    )
 
     outputs["uae_ip_list"] = json.dumps(uae_list)
     outputs["blocking_ip_list"] = json.dumps(blocking_list)
