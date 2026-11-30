@@ -206,7 +206,7 @@ def block_fortigate_dc_ip(value=None, comment=None, **kwargs):
                 "octet, e.g. '94.*'."
             )
 
-        while len(concrete_octets) < 4:
+        for _ in range(4 - len(concrete_octets)):
             concrete_octets.append("0")
 
         return ipaddress.ip_network(".".join(concrete_octets) + f"/{prefix_len}", strict=False)
