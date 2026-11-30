@@ -12,6 +12,17 @@ Every IP gets its own address object (unavoidable), but the
 address-group membership update is batched into a single GET + a
 single PUT covering every IP in the call, instead of one GET+PUT per IP.
 
+An optional "allowlist" input (and/or the FORTIGATE_DR_IP_ALLOWLIST
+environment variable, for a standing list that doesn't need to be
+wired every call) names IPs/subnets/wildcards that must never be
+blocked here, regardless of what's in "value" - same entry format as
+ioc_blocker.py's IP_ALLOWLIST_FILE: an exact IP ("198.51.100.7"), a
+CIDR range ("203.0.113.0/24"), or a trailing wildcard ("94.*",
+"94.10.*"). A value matching the allowlist is skipped before any
+FortiGate API call is made for it, and reported separately in
+allowlisted_json - it never shows up in results_json/success_count/
+failed_count, since it was never attempted.
+
 Every return path is tagged "[DR-IP]", including per-item failures
 inside a batch and the catch-all exception handler.
 
@@ -23,10 +34,13 @@ How to use in SOAR:
     1. Playbook editor -> Custom Function -> New Custom Function,
        name it "block_fortigate_dr_ip".
     2. Input parameters: value (string - accepts a list too),
-       comment (string - accepts a list too)
+       comment (string - accepts a list too), allowlist (string -
+       accepts a list too; optional - leave unwired to rely on
+       FORTIGATE_DR_IP_ALLOWLIST alone, or on no allowlist at all)
     3. Output parameters: success (boolean), detail (string),
        results_json (string), success_count (numeric),
-       failed_count (numeric)
+       failed_count (numeric), allowlisted_json (string),
+       allowlisted_count (numeric)
     4. Paste everything from "import json" below into the editor.
     5. Wire only IP-typed indicators into this block; wire DOMAIN ones
        to step3b2_block_fortigate_dr_domain.py instead.
@@ -35,23 +49,30 @@ Credentials: reads FORTIGATE_DR_HOST / FORTIGATE_DR_API_KEY /
 FORTIGATE_DR_VDOM / FORTIGATE_DR_IP_GROUP / FORTIGATE_DR_VERIFY_TLS
 from environment variables by default. In SOAR, prefer pulling these
 from a configured Asset - see the commented block near the bottom of
-the function.
+the function. FORTIGATE_DR_IP_ALLOWLIST (optional, comma/newline-
+separated) is a standing allowlist merged with the "allowlist" input.
 """
 
 
-def block_fortigate_dr_ip(value=None, comment=None, **kwargs):
+def block_fortigate_dr_ip(value=None, comment=None, allowlist=None, **kwargs):
     """
     Args:
         value (CEF type: ip) -- one IPv4 address, or a list of them
         comment (CEF type: string) -- one comment applied to every IP,
             or a list of per-IP comments matching value's length
+        allowlist (CEF type: string) -- optional; one or more IPs/
+            subnets/wildcards ("198.51.100.7", "203.0.113.0/24",
+            "94.*") that must never be blocked, merged with
+            FORTIGATE_DR_IP_ALLOWLIST
 
     Returns a JSON-serializable object that implements the configured data paths:
-        success (CEF type: boolean) -- True only if every IP in this call succeeded
+        success (CEF type: boolean) -- True only if every attempted IP in this call succeeded
         detail (CEF type: string) -- one-line summary
-        results_json (CEF type: string) -- JSON array of {value, success, detail}
+        results_json (CEF type: string) -- JSON array of {value, success, detail} - allowlisted IPs are NOT included
         success_count (CEF type: numeric)
         failed_count (CEF type: numeric)
+        allowlisted_json (CEF type: string) -- JSON array of IPs skipped because they matched the allowlist
+        allowlisted_count (CEF type: numeric)
     """
     ########################## Custom Code Goes Below This Line ##########################
     import ast
@@ -79,6 +100,7 @@ def block_fortigate_dr_ip(value=None, comment=None, **kwargs):
 
     FORTIGATE_ADDRESS_PATH = "/api/v2/cmdb/firewall/address"
     FORTIGATE_GROUP_PATH = "/api/v2/cmdb/firewall/addrgrp"
+    FORTIGATE_IP_ALLOWLIST_ENV = os.environ.get("FORTIGATE_DR_IP_ALLOWLIST", "")
 
     outputs = {
         "success": False,
@@ -86,6 +108,8 @@ def block_fortigate_dr_ip(value=None, comment=None, **kwargs):
         "results_json": "[]",
         "success_count": 0,
         "failed_count": 0,
+        "allowlisted_json": "[]",
+        "allowlisted_count": 0,
     }
 
     def _item_scalar(v):
@@ -134,11 +158,97 @@ def block_fortigate_dr_ip(value=None, comment=None, **kwargs):
 
         return [v]
 
+    def wildcard_to_network(pattern):
+        # "94.*" -> 94.0.0.0/8, "94.10.*" -> 94.10.0.0/16, etc. - a
+        # "*" means "this octet and everything after it is
+        # wildcarded." Wildcards must trail the concrete octets.
+        octets = pattern.split(".")
+
+        if not 1 <= len(octets) <= 4:
+            raise ValueError(f"Invalid wildcard IP range: {pattern}")
+
+        concrete_octets = []
+        prefix_len = 0
+        seen_wildcard = False
+
+        for octet in octets:
+            if octet == "*":
+                seen_wildcard = True
+                continue
+
+            if seen_wildcard:
+                raise ValueError(
+                    f"Invalid wildcard IP range '{pattern}': wildcards must "
+                    "trail the concrete octets, e.g. '94.*' or '94.10.*'."
+                )
+
+            if not octet.isdigit() or not 0 <= int(octet) <= 255:
+                raise ValueError(f"Invalid wildcard IP range: {pattern}")
+
+            concrete_octets.append(octet)
+            prefix_len += 8
+
+        if not seen_wildcard:
+            raise ValueError(f"No wildcard '*' found in pattern: {pattern}")
+
+        if not concrete_octets:
+            raise ValueError(
+                f"Invalid wildcard IP range '{pattern}': a bare '*' would "
+                "allowlist every IPv4 address. Give at least one concrete "
+                "octet, e.g. '94.*'."
+            )
+
+        while len(concrete_octets) < 4:
+            concrete_octets.append("0")
+
+        return ipaddress.ip_network(".".join(concrete_octets) + f"/{prefix_len}", strict=False)
+
+    def parse_allowlist_entry(raw_entry):
+        entry = raw_entry.strip()
+        if "*" in entry:
+            return wildcard_to_network(entry)
+        if "/" in entry:
+            return ipaddress.ip_network(entry, strict=False)
+        return ipaddress.ip_network(entry + "/32", strict=False)
+
+    def is_ip_allowlisted(ip_value, allowlist_networks):
+        try:
+            address = ipaddress.ip_address(ip_value)
+        except ValueError:
+            return False
+        return any(address in network for network in allowlist_networks)
+
     values = []
     for raw in _to_list(value):
         for item in _split_multi(_item_scalar(raw)):
             if item:
                 values.append(item)
+
+    allowlist_raw_entries = []
+    for raw in _to_list(allowlist):
+        for item in _split_multi(_item_scalar(raw)):
+            if item:
+                allowlist_raw_entries.append(item)
+    if FORTIGATE_IP_ALLOWLIST_ENV:
+        for item in _split_multi(FORTIGATE_IP_ALLOWLIST_ENV):
+            if item:
+                allowlist_raw_entries.append(item)
+
+    allowlist_networks = []
+    for raw_entry in allowlist_raw_entries:
+        try:
+            allowlist_networks.append(parse_allowlist_entry(raw_entry))
+        except ValueError:
+            pass  # an unparseable allowlist entry is ignored, never treated as a match
+
+    if allowlist_networks:
+        allowlisted_values = [v for v in values if is_ip_allowlisted(v, allowlist_networks)]
+        values = [v for v in values if v not in allowlisted_values]
+    else:
+        allowlisted_values = []
+
+    outputs["allowlisted_json"] = json.dumps(allowlisted_values)
+    outputs["allowlisted_count"] = len(allowlisted_values)
 
     comments = [_item_scalar(c) for c in _to_list(comment)]
 
@@ -158,7 +268,14 @@ def block_fortigate_dr_ip(value=None, comment=None, **kwargs):
         return outputs
 
     if not values:
-        outputs["detail"] = f"{TAG} No 'value' (IP address) provided."
+        if allowlisted_values:
+            outputs["success"] = True
+            outputs["detail"] = (
+                f"{TAG} All {len(allowlisted_values)} IP(s) matched the allowlist - "
+                "nothing to block (see allowlisted_json)."
+            )
+        else:
+            outputs["detail"] = f"{TAG} No 'value' (IP address) provided."
         assert json.dumps(outputs)
         return outputs
 
@@ -342,6 +459,7 @@ def block_fortigate_dr_ip(value=None, comment=None, **kwargs):
     outputs["detail"] = (
         f"{TAG} {FORTIGATE_HOST}: {success_count}/{len(item_results)} IP(s) blocked"
         + ("" if failed_count == 0 else f", {failed_count} failed (see results_json)")
+        + ("" if not allowlisted_values else f", {len(allowlisted_values)} allowlisted (see allowlisted_json)")
     )
 
     # Return a JSON-serializable object
