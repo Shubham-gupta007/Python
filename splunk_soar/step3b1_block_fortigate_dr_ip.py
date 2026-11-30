@@ -12,16 +12,17 @@ Every IP gets its own address object (unavoidable), but the
 address-group membership update is batched into a single GET + a
 single PUT covering every IP in the call, instead of one GET+PUT per IP.
 
-An optional "allowlist" input (and/or the FORTIGATE_DR_IP_ALLOWLIST
-environment variable, for a standing list that doesn't need to be
-wired every call) names IPs/subnets/wildcards that must never be
-blocked here, regardless of what's in "value" - same entry format as
-ioc_blocker.py's IP_ALLOWLIST_FILE: an exact IP ("198.51.100.7"), a
-CIDR range ("203.0.113.0/24"), or a trailing wildcard ("94.*",
-"94.10.*"). A value matching the allowlist is skipped before any
-FortiGate API call is made for it, and reported separately in
-allowlisted_json - it never shows up in results_json/success_count/
-failed_count, since it was never attempted.
+FORTIGATE_DR_IP_ALLOWLIST_HARDCODED below (edit it directly in this
+code - not an input, so nothing needs to be wired in the playbook)
+and/or the FORTIGATE_DR_IP_ALLOWLIST environment variable name
+IPs/subnets/wildcards that must never be blocked here, regardless of
+what's in "value" - same entry format as ioc_blocker.py's
+IP_ALLOWLIST_FILE: an exact IP ("198.51.100.7"), a CIDR range
+("203.0.113.0/24"), or a trailing wildcard ("94.*", "94.10.*"). A
+value matching the allowlist is skipped before any FortiGate API call
+is made for it, and reported separately in allowlisted_json - it
+never shows up in results_json/success_count/failed_count, since it
+was never attempted.
 
 Every return path is tagged "[DR-IP]", including per-item failures
 inside a batch and the catch-all exception handler.
@@ -34,9 +35,9 @@ How to use in SOAR:
     1. Playbook editor -> Custom Function -> New Custom Function,
        name it "block_fortigate_dr_ip".
     2. Input parameters: value (string - accepts a list too),
-       comment (string - accepts a list too), allowlist (string -
-       accepts a list too; optional - leave unwired to rely on
-       FORTIGATE_DR_IP_ALLOWLIST alone, or on no allowlist at all)
+       comment (string - accepts a list too). No "allowlist" input -
+       edit FORTIGATE_DR_IP_ALLOWLIST_HARDCODED directly in the code
+       below instead (and/or set FORTIGATE_DR_IP_ALLOWLIST).
     3. Output parameters: success (boolean), detail (string),
        results_json (string), success_count (numeric),
        failed_count (numeric), allowlisted_json (string),
@@ -50,20 +51,16 @@ FORTIGATE_DR_VDOM / FORTIGATE_DR_IP_GROUP / FORTIGATE_DR_VERIFY_TLS
 from environment variables by default. In SOAR, prefer pulling these
 from a configured Asset - see the commented block near the bottom of
 the function. FORTIGATE_DR_IP_ALLOWLIST (optional, comma/newline-
-separated) is a standing allowlist merged with the "allowlist" input.
+separated) is a standing allowlist merged with the hardcoded list.
 """
 
 
-def block_fortigate_dr_ip(value=None, comment=None, allowlist=None, **kwargs):
+def block_fortigate_dr_ip(value=None, comment=None, **kwargs):
     """
     Args:
         value (CEF type: ip) -- one IPv4 address, or a list of them
         comment (CEF type: string) -- one comment applied to every IP,
             or a list of per-IP comments matching value's length
-        allowlist (CEF type: string) -- optional; one or more IPs/
-            subnets/wildcards ("198.51.100.7", "203.0.113.0/24",
-            "94.*") that must never be blocked, merged with
-            FORTIGATE_DR_IP_ALLOWLIST
 
     Returns a JSON-serializable object that implements the configured data paths:
         success (CEF type: boolean) -- True only if every attempted IP in this call succeeded
@@ -100,6 +97,14 @@ def block_fortigate_dr_ip(value=None, comment=None, allowlist=None, **kwargs):
 
     FORTIGATE_ADDRESS_PATH = "/api/v2/cmdb/firewall/address"
     FORTIGATE_GROUP_PATH = "/api/v2/cmdb/firewall/addrgrp"
+
+    # Fill this in directly with IPs/subnets/wildcards that must
+    # never be blocked on FortiGate DR, e.g.
+    #     FORTIGATE_DR_IP_ALLOWLIST_HARDCODED = ["198.51.100.7", "203.0.113.0/24", "94.*"]
+    # Same entry format as ioc_blocker.py's IP_ALLOWLIST_FILE. Merged
+    # with FORTIGATE_DR_IP_ALLOWLIST (env var) below if that's also set.
+    FORTIGATE_DR_IP_ALLOWLIST_HARDCODED = []
+
     FORTIGATE_IP_ALLOWLIST_ENV = os.environ.get("FORTIGATE_DR_IP_ALLOWLIST", "")
 
     outputs = {
@@ -224,11 +229,7 @@ def block_fortigate_dr_ip(value=None, comment=None, allowlist=None, **kwargs):
             if item:
                 values.append(item)
 
-    allowlist_raw_entries = []
-    for raw in _to_list(allowlist):
-        for item in _split_multi(_item_scalar(raw)):
-            if item:
-                allowlist_raw_entries.append(item)
+    allowlist_raw_entries = [entry for entry in FORTIGATE_DR_IP_ALLOWLIST_HARDCODED if entry]
     if FORTIGATE_IP_ALLOWLIST_ENV:
         for item in _split_multi(FORTIGATE_IP_ALLOWLIST_ENV):
             if item:
