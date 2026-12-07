@@ -99,11 +99,9 @@ def check_ip_virustotal_uae(value=None, **kwargs):
 
     import phantom.rules as phantom
 
-    phantom_debug = phantom.debug_print
-
     TAG = "[VT-UAE]"
 
-    phantom_debug(f"{TAG} called with raw value={value!r}")
+    phantom.debug_print(f"{TAG} called with raw value={value!r}")
 
     VT_API_KEY = os.environ.get("VT_API_KEY", "")
     VT_REQUEST_DELAY_SECONDS = float(os.environ.get("VT_REQUEST_DELAY_SECONDS", "0") or 0)
@@ -177,27 +175,27 @@ def check_ip_virustotal_uae(value=None, **kwargs):
             if item and item not in values:
                 values.append(item)
 
-    phantom_debug(f"{TAG} parsed {len(values)} unique IP(s) from input: {values}")
+    phantom.debug_print(f"{TAG} parsed {len(values)} unique IP(s) from input: {values}")
 
     if not values:
-        phantom_debug(f"{TAG} no values parsed - returning early")
+        phantom.debug_print(f"{TAG} no values parsed - returning early")
         outputs["detail"] = f"{TAG} No 'value' (IP address) provided."
         assert json.dumps(outputs)
         return outputs
 
     if not VT_API_KEY:
-        phantom_debug(f"{TAG} VT_API_KEY is not set - returning early")
+        phantom.debug_print(f"{TAG} VT_API_KEY is not set - returning early")
         outputs["detail"] = f"{TAG} Not configured: VT_API_KEY is empty."
         assert json.dumps(outputs)
         return outputs
 
     def vt_lookup_country(ip_value):
         if VT_REQUEST_DELAY_SECONDS > 0:
-            phantom_debug(f"{TAG} sleeping {VT_REQUEST_DELAY_SECONDS}s before querying {ip_value}")
+            phantom.debug_print(f"{TAG} sleeping {VT_REQUEST_DELAY_SECONDS}s before querying {ip_value}")
             time.sleep(VT_REQUEST_DELAY_SECONDS)
 
         url = VT_API_URL + urllib.parse.quote(ip_value, safe="")
-        phantom_debug(f"{TAG} GET {url}")
+        phantom.debug_print(f"{TAG} GET {url}")
         request = urllib.request.Request(url, headers={"x-apikey": VT_API_KEY}, method="GET")
 
         context = ssl.create_default_context()
@@ -219,10 +217,10 @@ def check_ip_virustotal_uae(value=None, **kwargs):
             # unhelpful. Flagged network_error=True so the circuit
             # breaker above can tell "VT said no" apart from "we never
             # got an answer at all".
-            phantom_debug(f"{TAG} {ip_value}: URLError - {error.reason}")
+            phantom.debug_print(f"{TAG} {ip_value}: URLError - {error.reason}")
             return None, f"VirusTotal lookup failed: {error.reason}", True
 
-        phantom_debug(f"{TAG} {ip_value}: HTTP {status_code}")
+        phantom.debug_print(f"{TAG} {ip_value}: HTTP {status_code}")
 
         if status_code == 429:
             return None, "VirusTotal rate limit hit (HTTP 429) - see VT_REQUEST_DELAY_SECONDS", False
@@ -261,7 +259,7 @@ def check_ip_virustotal_uae(value=None, **kwargs):
                 "connection failures already seen in this batch (network/proxy issue to "
                 "virustotal.com, not a per-IP problem). See VT_CONSECUTIVE_FAILURE_LIMIT."
             )
-            phantom_debug(f"{TAG} {ip_value}: {error}")
+            phantom.debug_print(f"{TAG} {ip_value}: {error}")
             lookup_errors.append({"value": ip_value, "error": error})
             blocking_list.append(ip_value)
             continue
@@ -270,15 +268,15 @@ def check_ip_virustotal_uae(value=None, **kwargs):
             country, error, is_network_error = vt_lookup_country(ip_value)
         except Exception as lookup_error:
             country, error, is_network_error = None, f"Exception ({type(lookup_error).__name__}): {lookup_error}", True
-            phantom_debug(f"{TAG} {ip_value}: unhandled exception during lookup - {error}")
+            phantom.debug_print(f"{TAG} {ip_value}: unhandled exception during lookup - {error}")
 
-        phantom_debug(f"{TAG} {ip_value}: country={country!r} error={error!r}")
+        phantom.debug_print(f"{TAG} {ip_value}: country={country!r} error={error!r}")
 
         if is_network_error:
             consecutive_network_failures += 1
             if consecutive_network_failures >= VT_CONSECUTIVE_FAILURE_LIMIT:
                 breaker_tripped = True
-                phantom_debug(
+                phantom.debug_print(
                     f"{TAG} {consecutive_network_failures} consecutive connection failures - "
                     "tripping circuit breaker, remaining IPs in this batch will be fail-opened "
                     "without another VirusTotal call"
@@ -287,7 +285,7 @@ def check_ip_virustotal_uae(value=None, **kwargs):
             consecutive_network_failures = 0
 
         if country in UAE_COUNTRY_CODES:
-            phantom_debug(f"{TAG} {ip_value}: classified UAE - added to uae_ip_list")
+            phantom.debug_print(f"{TAG} {ip_value}: classified UAE - added to uae_ip_list")
             uae_list.append(ip_value)
             continue
 
@@ -299,10 +297,10 @@ def check_ip_virustotal_uae(value=None, **kwargs):
         # default GEOIP_LOOKUP_FAILURE_ACTION="block") - the failure
         # is recorded in lookup_errors_json either way, so it's never
         # silent even though it doesn't hold up the block.
-        phantom_debug(f"{TAG} {ip_value}: classified non-UAE - added to blocking_ip_list")
+        phantom.debug_print(f"{TAG} {ip_value}: classified non-UAE - added to blocking_ip_list")
         blocking_list.append(ip_value)
 
-    phantom_debug(
+    phantom.debug_print(
         f"{TAG} done - uae={len(uae_list)} blocking={len(blocking_list)} errors={len(lookup_errors)}"
     )
 
