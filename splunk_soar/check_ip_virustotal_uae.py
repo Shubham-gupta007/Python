@@ -51,6 +51,25 @@ from environment variables - same names as ioc_blocker.py's
 GEOIP_METHOD="virustotal" settings. VT_REQUEST_DELAY_SECONDS (default
 0) is a sleep before every VirusTotal call - set e.g. 15 on the free
 4-requests/minute tier if you're checking many IPs in one run.
+
+VT_TIMEOUT_SECONDS (default 30) is the per-request socket timeout.
+
+Bulk-timeout circuit breaker: if VT_CONSECUTIVE_FAILURE_LIMIT (default
+3) network-level lookups in a row fail (connection error/timeout -
+NOT a successful HTTP response like 429 or a 200 with no country,
+which prove the network path itself works), every remaining IP in
+this batch is fail-opened straight into blocking_ip_list/
+lookup_errors_json WITHOUT another VirusTotal call. This exists
+because a real-world failure mode is every single lookup hanging for
+the full VT_TIMEOUT_SECONDS with zero successes - the signature of
+outbound HTTPS to www.virustotal.com being silently dropped by a
+firewall/proxy on the SOAR host's network path, not VirusTotal being
+slow. Without the breaker, a batch of 40 IPs in that state burns
+40 * VT_TIMEOUT_SECONDS serially (here it was already ~30s per IP
+across four consecutive timeouts) and can exceed the playbook's own
+run timeout. If you see this breaker trip, VirusTotal connectivity
+needs fixing on the SOAR host (proxy config, firewall egress rule) -
+it is not a bug in this function's logic.
 """
 
 
@@ -89,6 +108,8 @@ def check_ip_virustotal_uae(value=None, **kwargs):
     VT_API_KEY = os.environ.get("VT_API_KEY", "")
     VT_REQUEST_DELAY_SECONDS = float(os.environ.get("VT_REQUEST_DELAY_SECONDS", "0") or 0)
     VT_VERIFY_TLS = os.environ.get("VT_VERIFY_TLS", "true").lower() == "true"
+    VT_TIMEOUT_SECONDS = float(os.environ.get("VT_TIMEOUT_SECONDS", "30") or 30)
+    VT_CONSECUTIVE_FAILURE_LIMIT = int(os.environ.get("VT_CONSECUTIVE_FAILURE_LIMIT", "3") or 3)
     VT_API_URL = "https://www.virustotal.com/api/v3/ip_addresses/"
     UAE_COUNTRY_CODES = {"AE"}
 
@@ -185,48 +206,85 @@ def check_ip_virustotal_uae(value=None, **kwargs):
             context.verify_mode = ssl.CERT_NONE
 
         try:
-            with urllib.request.urlopen(request, timeout=30, context=context) as response:
+            with urllib.request.urlopen(request, timeout=VT_TIMEOUT_SECONDS, context=context) as response:
                 status_code = response.status
                 body_text = response.read().decode("utf-8", errors="replace")
         except urllib.error.HTTPError as error:
             status_code = error.code
             body_text = error.read().decode("utf-8", errors="replace")
         except urllib.error.URLError as error:
+            # Connection-level failure (timeout, DNS, refused, dropped
+            # by a firewall) - the network path itself didn't work,
+            # as opposed to VirusTotal responding with something
+            # unhelpful. Flagged network_error=True so the circuit
+            # breaker above can tell "VT said no" apart from "we never
+            # got an answer at all".
             phantom_debug(f"{TAG} {ip_value}: URLError - {error.reason}")
-            return None, f"VirusTotal lookup failed: {error.reason}"
+            return None, f"VirusTotal lookup failed: {error.reason}", True
 
         phantom_debug(f"{TAG} {ip_value}: HTTP {status_code}")
 
         if status_code == 429:
-            return None, "VirusTotal rate limit hit (HTTP 429) - see VT_REQUEST_DELAY_SECONDS"
+            return None, "VirusTotal rate limit hit (HTTP 429) - see VT_REQUEST_DELAY_SECONDS", False
 
         if status_code != 200:
-            return None, f"VirusTotal returned HTTP {status_code}"
+            return None, f"VirusTotal returned HTTP {status_code}", False
 
         try:
             data = json.loads(body_text)
         except ValueError:
-            return None, "VirusTotal returned a non-JSON response"
+            return None, "VirusTotal returned a non-JSON response", False
 
         country = ((data.get("data") or {}).get("attributes") or {}).get("country")
 
         if not country:
-            return None, "VirusTotal response did not include a country"
+            return None, "VirusTotal response did not include a country", False
 
-        return country.upper(), None
+        return country.upper(), None, False
 
     uae_list = []
     blocking_list = []
     lookup_errors = []
 
+    consecutive_network_failures = 0
+    breaker_tripped = False
+
     for ip_value in values:
+        if breaker_tripped:
+            # Already proven (by VT_CONSECUTIVE_FAILURE_LIMIT prior
+            # IPs in a row) that VirusTotal is unreachable from here -
+            # skip the call entirely instead of burning another
+            # VT_TIMEOUT_SECONDS finding that out again. Same fail-open
+            # handling as a real lookup error: recorded, still blocked.
+            error = (
+                f"Skipped VirusTotal lookup - {VT_CONSECUTIVE_FAILURE_LIMIT} consecutive "
+                "connection failures already seen in this batch (network/proxy issue to "
+                "virustotal.com, not a per-IP problem). See VT_CONSECUTIVE_FAILURE_LIMIT."
+            )
+            phantom_debug(f"{TAG} {ip_value}: {error}")
+            lookup_errors.append({"value": ip_value, "error": error})
+            blocking_list.append(ip_value)
+            continue
+
         try:
-            country, error = vt_lookup_country(ip_value)
+            country, error, is_network_error = vt_lookup_country(ip_value)
         except Exception as lookup_error:
-            country, error = None, f"Exception ({type(lookup_error).__name__}): {lookup_error}"
+            country, error, is_network_error = None, f"Exception ({type(lookup_error).__name__}): {lookup_error}", True
             phantom_debug(f"{TAG} {ip_value}: unhandled exception during lookup - {error}")
 
         phantom_debug(f"{TAG} {ip_value}: country={country!r} error={error!r}")
+
+        if is_network_error:
+            consecutive_network_failures += 1
+            if consecutive_network_failures >= VT_CONSECUTIVE_FAILURE_LIMIT:
+                breaker_tripped = True
+                phantom_debug(
+                    f"{TAG} {consecutive_network_failures} consecutive connection failures - "
+                    "tripping circuit breaker, remaining IPs in this batch will be fail-opened "
+                    "without another VirusTotal call"
+                )
+        else:
+            consecutive_network_failures = 0
 
         if country in UAE_COUNTRY_CODES:
             phantom_debug(f"{TAG} {ip_value}: classified UAE - added to uae_ip_list")
@@ -259,6 +317,13 @@ def check_ip_virustotal_uae(value=None, **kwargs):
         f"{TAG} {len(values)} IP(s) checked - {len(uae_list)} UAE (not blocked), "
         f"{len(blocking_list)} to block"
         + (f", {len(lookup_errors)} lookup error(s) (still included in blocking list)" if lookup_errors else "")
+        + (
+            f" - WARNING: {VT_CONSECUTIVE_FAILURE_LIMIT} consecutive VirusTotal connection "
+            "failures tripped the circuit breaker; remaining IPs were fail-opened without a "
+            "lookup. Check VirusTotal network egress/proxy from the SOAR host."
+            if breaker_tripped
+            else ""
+        )
     )
 
     # Return a JSON-serializable object
