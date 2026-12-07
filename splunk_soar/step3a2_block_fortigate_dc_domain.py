@@ -6,7 +6,11 @@ DOMAIN-only counterpart to step3a1_block_fortigate_dc_ip.py. Accepts
 EITHER a single domain string OR a list of domains in "value" - a
 single value is just treated as a batch of one, so you can wire this
 to one indicator or to an entire list straight from a CSV/advisory
-without changing anything.
+without changing anything. Built specifically so
+step_split_iocs_by_type.py's domain_list output - a JSON array string,
+or whatever shape SOAR hands it across - wires straight into this
+function's "value" input with nothing in between (same as
+step4a_block_apex_hash.py does for sha256_list).
 
 Every domain gets its own address object (unavoidable), but the
 address-group membership update is batched into a single GET + a
