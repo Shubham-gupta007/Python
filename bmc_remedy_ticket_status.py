@@ -68,11 +68,8 @@ Output:
 
 
 Requirements:
-    Python 3
-    requests
-
-Install:
-    pip install requests
+    Python 3.6+ standard library only - no pip installs, works in
+    an air-gapped network.
 
 
 Environment:
@@ -81,6 +78,7 @@ Environment:
     export REMEDY_USERNAME="api_user"
     export REMEDY_PASSWORD="********"      # prompted for if not set
     export REMEDY_VERIFY_TLS="true"        # "false" for self-signed certs
+    export REMEDY_CA_BUNDLE="/path/ca.pem" # optional internal CA
 
 
 Run:
@@ -99,10 +97,12 @@ import getpass
 import json
 import os
 import re
+import ssl
 import sys
 import time
-
-import requests
+import urllib.error
+import urllib.parse
+import urllib.request
 
 
 # ============================================================
@@ -118,6 +118,10 @@ REMEDY_PASSWORD = os.environ.get("REMEDY_PASSWORD", "")
 VERIFY_TLS = os.environ.get(
     "REMEDY_VERIFY_TLS", "true"
 ).strip().lower() not in ("0", "false", "no")
+
+# Optional PEM file with your internal CA, for a Remedy certificate
+# signed by a private CA (common in air-gapped networks).
+CA_BUNDLE = os.environ.get("REMEDY_CA_BUNDLE", "")
 
 LOGIN_PATH = "/api/jwt/login"
 LOGOUT_PATH = "/api/jwt/logout"
@@ -173,7 +177,7 @@ class RemedyAuthError(RemedyError):
     pass
 
 
-def remedy_error_text(response):
+def remedy_error_text(body, reason=""):
     """
     Remedy returns errors as a JSON list:
 
@@ -184,17 +188,17 @@ def remedy_error_text(response):
     """
 
     try:
-        body = response.json()
+        data = json.loads(body)
     except ValueError:
-        return response.text.strip() or response.reason
+        return body.strip() or reason
 
-    if isinstance(body, dict):
-        body = [body]
+    if isinstance(data, dict):
+        data = [data]
 
     messages = []
 
-    if isinstance(body, list):
-        for item in body:
+    if isinstance(data, list):
+        for item in data:
             if not isinstance(item, dict):
                 continue
             text = item.get("messageText", "")
@@ -207,7 +211,7 @@ def remedy_error_text(response):
             if text:
                 messages.append(text)
 
-    return "; ".join(messages) or response.text.strip()
+    return "; ".join(messages) or body.strip() or reason
 
 
 # ============================================================
@@ -223,14 +227,24 @@ class RemedyClient:
             client.get_incident_statuses([...])
     """
 
-    def __init__(self, base_url, username, password, verify_tls=True):
+    def __init__(self, base_url, username, password, verify_tls=True,
+                 ca_bundle=""):
         self.base_url = base_url.rstrip("/")
         self.username = username
         self.password = password
-        self.session = requests.Session()
-        self.session.verify = verify_tls
         self.token = None
         self.token_issued_at = 0.0
+
+        if verify_tls:
+            context = ssl.create_default_context(cafile=ca_bundle or None)
+        else:
+            context = ssl.create_default_context()
+            context.check_hostname = False
+            context.verify_mode = ssl.CERT_NONE
+
+        self.opener = urllib.request.build_opener(
+            urllib.request.HTTPSHandler(context=context)
+        )
 
     def __enter__(self):
         self.login()
@@ -238,46 +252,66 @@ class RemedyClient:
 
     def __exit__(self, exc_type, exc, tb):
         self.logout()
-        self.session.close()
+
+    # --------------------------------------------------------
+    # HTTP
+    # --------------------------------------------------------
+
+    def _send(self, method, url, data=None, headers=None):
+        """
+        Returns (status_code, body_text). HTTP error codes are
+        returned, not raised; only network failures raise.
+        """
+
+        request = urllib.request.Request(
+            url, data=data, headers=headers or {}, method=method
+        )
+
+        try:
+            with self.opener.open(request, timeout=REQUEST_TIMEOUT) as resp:
+                return resp.status, resp.read().decode("utf-8", "replace")
+        except urllib.error.HTTPError as exc:
+            body = exc.read().decode("utf-8", "replace")
+            return exc.code, body or exc.reason
+        except (urllib.error.URLError, OSError) as exc:
+            reason = getattr(exc, "reason", exc)
+            raise RemedyError(
+                "Cannot reach Remedy at {}: {}".format(self.base_url, reason)
+            )
 
     # --------------------------------------------------------
     # LOGIN / LOGOUT
     # --------------------------------------------------------
 
     def login(self):
-        try:
-            response = self.session.post(
-                self.base_url + LOGIN_PATH,
-                data={
-                    "username": self.username,
-                    "password": self.password,
-                },
-                headers={
-                    "Content-Type": "application/x-www-form-urlencoded",
-                },
-                timeout=REQUEST_TIMEOUT,
-            )
-        except requests.RequestException as exc:
-            raise RemedyError(
-                "Cannot reach Remedy at {}: {}".format(self.base_url, exc)
-            )
+        status, body = self._send(
+            "POST",
+            self.base_url + LOGIN_PATH,
+            data=urllib.parse.urlencode({
+                "username": self.username,
+                "password": self.password,
+            }).encode("utf-8"),
+            headers={
+                "Content-Type": "application/x-www-form-urlencoded",
+            },
+        )
 
-        if response.status_code in (401, 403):
+        if status in (401, 403):
             raise RemedyAuthError(
                 "Login failed for user '{}': {}".format(
-                    self.username, remedy_error_text(response)
+                    self.username, remedy_error_text(body)
                 )
             )
 
-        if response.status_code != 200:
+        if status != 200:
             raise RemedyAuthError(
                 "Login failed (HTTP {}): {}".format(
-                    response.status_code, remedy_error_text(response)
+                    status, remedy_error_text(body)
                 )
             )
 
         # The token is the whole plain-text body.
-        token = response.text.strip()
+        token = body.strip()
 
         # A login page / HTML error from a proxy would also be 200.
         if not token or token.startswith("<") or " " in token:
@@ -295,12 +329,11 @@ class RemedyClient:
             return
 
         try:
-            self.session.post(
-                self.base_url + LOGOUT_PATH,
-                headers=self._auth_header(),
-                timeout=REQUEST_TIMEOUT,
+            self._send(
+                "POST", self.base_url + LOGOUT_PATH,
+                data=b"", headers=self._auth_header(),
             )
-        except requests.RequestException:
+        except RemedyError:
             # Token expires on its own; nothing else to do.
             pass
         finally:
@@ -325,40 +358,36 @@ class RemedyClient:
         the server) log in again and retry exactly once.
         """
 
+        if params:
+            url += "?" + urllib.parse.urlencode(
+                params, quote_via=urllib.parse.quote
+            )
+
         self._ensure_token()
 
         for attempt in (1, 2):
-            try:
-                response = self.session.get(
-                    url,
-                    params=params,
-                    headers={
-                        **self._auth_header(),
-                        "Accept": "application/json",
-                    },
-                    timeout=REQUEST_TIMEOUT,
-                )
-            except requests.RequestException as exc:
-                raise RemedyError("Request to Remedy failed: {}".format(exc))
+            headers = self._auth_header()
+            headers["Accept"] = "application/json"
+            status, body = self._send("GET", url, headers=headers)
 
-            if response.status_code == 401 and attempt == 1:
+            if status == 401 and attempt == 1:
                 self.token = None
                 self.login()
                 continue
 
-            if response.status_code != 200:
+            if status != 200:
                 raise RemedyError(
                     "HTTP {} from Remedy: {}".format(
-                        response.status_code, remedy_error_text(response)
+                        status, remedy_error_text(body)
                     )
                 )
 
             try:
-                return response.json()
+                return json.loads(body)
             except ValueError:
                 raise RemedyError(
                     "Remedy returned a non-JSON response: {}".format(
-                        response.text[:200]
+                        body[:200]
                     )
                 )
 
@@ -378,7 +407,8 @@ class RemedyClient:
             "limit": page_size,
         }
 
-        url = self.base_url + "/api/arsys/v1/entry/" + form
+        url = (self.base_url + "/api/arsys/v1/entry/"
+               + urllib.parse.quote(form, safe=":"))
         entries = []
 
         while url:
@@ -616,12 +646,9 @@ def main():
         "Remedy password for {}: ".format(REMEDY_USERNAME)
     )
 
-    if not VERIFY_TLS:
-        requests.packages.urllib3.disable_warnings()
-
     try:
         with RemedyClient(
-            REMEDY_URL, REMEDY_USERNAME, password, VERIFY_TLS
+            REMEDY_URL, REMEDY_USERNAME, password, VERIFY_TLS, CA_BUNDLE
         ) as client:
             results = client.get_incident_statuses(incident_ids)
     except RemedyError as exc:

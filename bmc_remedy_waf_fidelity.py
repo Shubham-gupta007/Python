@@ -52,12 +52,8 @@ Login:
 
 
 Requirements:
-    Python 3
-    requests
-    openpyxl
-
-Install:
-    pip install requests openpyxl
+    Python 3.6+ standard library only - no pip installs, works in
+    an air-gapped network.
 
 
 Environment:
@@ -66,6 +62,7 @@ Environment:
     export REMEDY_USERNAME="api_user"
     export REMEDY_PASSWORD="********"      # prompted for if not set
     export REMEDY_VERIFY_TLS="true"        # "false" for self-signed certs
+    export REMEDY_CA_BUNDLE="/path/ca.pem" # optional internal CA
 
 
 Run:
@@ -83,12 +80,9 @@ import calendar
 import getpass
 import re
 import sys
+import zipfile
 from datetime import date, datetime, timedelta
-
-import requests
-from openpyxl import Workbook
-from openpyxl.styles import Alignment, Font, PatternFill
-from openpyxl.utils import get_column_letter
+from xml.sax.saxutils import escape as xml_escape
 
 import bmc_remedy_ticket_status as remedy
 
@@ -324,12 +318,227 @@ INCIDENT_COLUMNS = [
     ("Comments", 70),
 ]
 
-HEADER_FONT = Font(bold=True, color="FFFFFF")
-HEADER_FILL = PatternFill("solid", fgColor="1F4E78")
-TP_FILL = PatternFill("solid", fgColor="E2EFDA")
-FP_FILL = PatternFill("solid", fgColor="FCE4D6")
-WRAP_TOP = Alignment(wrap_text=True, vertical="top")
+# ------------------------------------------------------------
+# Minimal .xlsx writer (standard library only)
+#
+# An .xlsx file is a zip of XML parts. Only what this report needs is
+# written: inline strings, formulas, a few cell styles, column widths,
+# a frozen header and an auto-filter.
+# ------------------------------------------------------------
 
+# Cell style ids - index into <cellXfs> in STYLES_XML.
+S_DEFAULT, S_HEADER, S_WRAP, S_TP, S_FP = 0, 1, 2, 3, 4
+S_TITLE, S_BOLD, S_PERCENT, S_BOLD_PERCENT, S_NOTE = 5, 6, 7, 8, 9
+
+STYLES_XML = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+<fonts count="5">
+<font><sz val="11"/><name val="Calibri"/></font>
+<font><b/><sz val="11"/><color rgb="FFFFFFFF"/><name val="Calibri"/></font>
+<font><b/><sz val="11"/><name val="Calibri"/></font>
+<font><b/><sz val="14"/><name val="Calibri"/></font>
+<font><i/><sz val="11"/><color rgb="FF595959"/><name val="Calibri"/></font>
+</fonts>
+<fills count="5">
+<fill><patternFill patternType="none"/></fill>
+<fill><patternFill patternType="gray125"/></fill>
+<fill><patternFill patternType="solid"><fgColor rgb="FF1F4E78"/></patternFill></fill>
+<fill><patternFill patternType="solid"><fgColor rgb="FFE2EFDA"/></patternFill></fill>
+<fill><patternFill patternType="solid"><fgColor rgb="FFFCE4D6"/></patternFill></fill>
+</fills>
+<borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders>
+<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>
+<cellXfs count="10">
+<xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>
+<xf numFmtId="0" fontId="1" fillId="2" borderId="0" xfId="0" applyFont="1" applyFill="1" applyAlignment="1"><alignment vertical="center" wrapText="1"/></xf>
+<xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0" applyAlignment="1"><alignment vertical="top" wrapText="1"/></xf>
+<xf numFmtId="0" fontId="0" fillId="3" borderId="0" xfId="0" applyFill="1" applyAlignment="1"><alignment vertical="top" wrapText="1"/></xf>
+<xf numFmtId="0" fontId="0" fillId="4" borderId="0" xfId="0" applyFill="1" applyAlignment="1"><alignment vertical="top" wrapText="1"/></xf>
+<xf numFmtId="0" fontId="3" fillId="0" borderId="0" xfId="0" applyFont="1"/>
+<xf numFmtId="0" fontId="2" fillId="0" borderId="0" xfId="0" applyFont="1"/>
+<xf numFmtId="10" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/>
+<xf numFmtId="10" fontId="2" fillId="0" borderId="0" xfId="0" applyFont="1" applyNumberFormat="1"/>
+<xf numFmtId="0" fontId="4" fillId="0" borderId="0" xfId="0" applyFont="1"/>
+</cellXfs>
+<cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles>
+</styleSheet>"""
+
+MAIN_NS = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+REL_NS = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+PKG_REL_NS = "http://schemas.openxmlformats.org/package/2006/relationships"
+
+# Characters XML 1.0 does not allow; Remedy text can contain them.
+XML_ILLEGAL = re.compile("[\\x00-\\x08\\x0b\\x0c\\x0e-\\x1f]")
+
+
+class Formula(str):
+    """A cell value written as an Excel formula (without the '=')."""
+
+
+class Sheet:
+    def __init__(self, name):
+        self.name = name
+        self.cells = {}            # (row, col) -> (value, style)
+        self.widths = {}           # col -> width
+        self.freeze = None         # e.g. "B2"
+        self.auto_filter = False
+
+    def set(self, row, col, value, style=S_DEFAULT):
+        self.cells[(row, col)] = (value, style)
+
+    @property
+    def max_row(self):
+        return max((r for r, _ in self.cells), default=1)
+
+    @property
+    def max_col(self):
+        return max((c for _, c in self.cells), default=1)
+
+
+def column_letter(col):
+    letters = ""
+    while col:
+        col, rem = divmod(col - 1, 26)
+        letters = chr(65 + rem) + letters
+    return letters
+
+
+def xml_text(value):
+    return xml_escape(XML_ILLEGAL.sub("", str(value)))
+
+
+def cell_xml(ref, value, style):
+    s = ' s="{}"'.format(style) if style else ""
+    if isinstance(value, Formula):
+        return '<c r="{}"{}><f>{}</f></c>'.format(ref, s, xml_text(value))
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return '<c r="{}"{}><v>{}</v></c>'.format(ref, s, value)
+    return '<c r="{}"{} t="inlineStr"><is><t xml:space="preserve">{}</t></is></c>'.format(
+        ref, s, xml_text(value))
+
+
+def sheet_xml(sheet):
+    last_ref = "{}{}".format(column_letter(sheet.max_col), sheet.max_row)
+    parts = [
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>',
+        '<worksheet xmlns="{}">'.format(MAIN_NS),
+        '<dimension ref="A1:{}"/>'.format(last_ref),
+        '<sheetViews><sheetView workbookViewId="0">',
+    ]
+
+    if sheet.freeze:
+        col = ord(sheet.freeze[0]) - 64
+        row = int(sheet.freeze[1:])
+        parts.append(
+            '<pane xSplit="{}" ySplit="{}" topLeftCell="{}" '
+            'activePane="bottomRight" state="frozen"/>'
+            '<selection pane="bottomRight"/>'.format(
+                col - 1, row - 1, sheet.freeze)
+        )
+    parts.append('</sheetView></sheetViews>')
+    parts.append('<sheetFormatPr defaultRowHeight="15"/>')
+
+    if sheet.widths:
+        parts.append("<cols>")
+        for col in sorted(sheet.widths):
+            parts.append('<col min="{0}" max="{0}" width="{1}" '
+                         'customWidth="1"/>'.format(col, sheet.widths[col]))
+        parts.append("</cols>")
+
+    parts.append("<sheetData>")
+    rows = {}
+    for (row, col), cell in sheet.cells.items():
+        rows.setdefault(row, []).append((col, cell))
+    for row in sorted(rows):
+        parts.append('<row r="{}">'.format(row))
+        for col, (value, style) in sorted(rows[row], key=lambda c: c[0]):
+            if value is None or value == "":
+                if style:
+                    parts.append('<c r="{}{}" s="{}"/>'.format(
+                        column_letter(col), row, style))
+                continue
+            parts.append(cell_xml(
+                "{}{}".format(column_letter(col), row), value, style))
+        parts.append("</row>")
+    parts.append("</sheetData>")
+
+    if sheet.auto_filter:
+        parts.append('<autoFilter ref="A1:{}"/>'.format(last_ref))
+
+    parts.append("</worksheet>")
+    return "".join(parts)
+
+
+def write_xlsx(path, sheets):
+    count = len(sheets)
+
+    content_types = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+        '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+        '<Default Extension="xml" ContentType="application/xml"/>'
+        '<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>'
+        '<Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>'
+        + "".join(
+            '<Override PartName="/xl/worksheets/sheet{}.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>'.format(i)
+            for i in range(1, count + 1))
+        + '</Types>'
+    )
+
+    root_rels = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<Relationships xmlns="{}">'
+        '<Relationship Id="rId1" Type="{}/officeDocument" Target="xl/workbook.xml"/>'
+        '</Relationships>'.format(PKG_REL_NS, REL_NS)
+    )
+
+    defined_names = "".join(
+        '<definedName name="_xlnm._FilterDatabase" localSheetId="{}" '
+        'hidden="1">\'{}\'!$A$1:${}${}</definedName>'.format(
+            index, xml_text(sheet.name), column_letter(sheet.max_col),
+            sheet.max_row)
+        for index, sheet in enumerate(sheets) if sheet.auto_filter
+    )
+
+    workbook = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<workbook xmlns="{}" xmlns:r="{}"><sheets>'.format(MAIN_NS, REL_NS)
+        + "".join(
+            '<sheet name="{}" sheetId="{}" r:id="rId{}"/>'.format(
+                xml_text(sheet.name), i, i)
+            for i, sheet in enumerate(sheets, start=1))
+        + "</sheets>"
+        + ("<definedNames>{}</definedNames>".format(defined_names)
+           if defined_names else "")
+        # Formulas are stored without results; make Excel compute them.
+        + '<calcPr calcId="0" fullCalcOnLoad="1"/></workbook>'
+    )
+
+    workbook_rels = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<Relationships xmlns="{}">'.format(PKG_REL_NS)
+        + "".join(
+            '<Relationship Id="rId{0}" Type="{1}/worksheet" '
+            'Target="worksheets/sheet{0}.xml"/>'.format(i, REL_NS)
+            for i in range(1, count + 1))
+        + '<Relationship Id="rId{}" Type="{}/styles" Target="styles.xml"/>'
+          '</Relationships>'.format(count + 1, REL_NS)
+    )
+
+    with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("[Content_Types].xml", content_types)
+        archive.writestr("_rels/.rels", root_rels)
+        archive.writestr("xl/workbook.xml", workbook)
+        archive.writestr("xl/_rels/workbook.xml.rels", workbook_rels)
+        archive.writestr("xl/styles.xml", STYLES_XML)
+        for i, sheet in enumerate(sheets, start=1):
+            archive.writestr(
+                "xl/worksheets/sheet{}.xml".format(i), sheet_xml(sheet))
+
+
+# ------------------------------------------------------------
+# Report sheets
+# ------------------------------------------------------------
 
 def excel_text(value):
     if value is None:
@@ -340,65 +549,52 @@ def excel_text(value):
     return value
 
 
-def style_header(sheet, row, count):
-    for col in range(1, count + 1):
-        cell = sheet.cell(row=row, column=col)
-        cell.font = HEADER_FONT
-        cell.fill = HEADER_FILL
-        cell.alignment = Alignment(vertical="center", wrap_text=True)
-
-
-def write_incidents_sheet(sheet, rows):
-    sheet.title = "All Incidents"
+def build_incidents_sheet(rows):
+    sheet = Sheet("All Incidents")
     names = [name for name, _ in INCIDENT_COLUMNS]
-    verdict_col = names.index("Verdict") + 1
 
-    sheet.append(names)
-    style_header(sheet, 1, len(names))
+    for col, (name, width) in enumerate(INCIDENT_COLUMNS, start=1):
+        sheet.set(1, col, name, S_HEADER)
+        sheet.widths[col] = width
 
-    for row in rows:
-        sheet.append([excel_text(row[name]) for name in names])
-        fill = TP_FILL if row["Verdict"] == TRUE_POSITIVE else FP_FILL
-        sheet.cell(row=sheet.max_row, column=verdict_col).fill = fill
+    for r, row in enumerate(rows, start=2):
+        for col, name in enumerate(names, start=1):
+            style = S_WRAP
+            if name == "Verdict":
+                style = S_TP if row["Verdict"] == TRUE_POSITIVE else S_FP
+            sheet.set(r, col, excel_text(row[name]), style)
 
-    for index, (_, width) in enumerate(INCIDENT_COLUMNS, start=1):
-        sheet.column_dimensions[get_column_letter(index)].width = width
-    for cells in sheet.iter_rows(min_row=2):
-        for cell in cells:
-            cell.alignment = WRAP_TOP
-
-    sheet.freeze_panes = "B2"
-    sheet.auto_filter.ref = sheet.dimensions
+    sheet.freeze = "B2"
+    sheet.auto_filter = True
+    return sheet
 
 
-def write_fidelity_sheet(sheet, rows, use_cases, start_day, end_day):
+def build_fidelity_sheet(rows, use_cases, start_day, end_day):
     """
     Counts are formulas over the All Incidents sheet so that a
     verdict corrected by hand flows into the fidelity rate.
     """
 
+    sheet = Sheet("Fidelity")
     names = [name for name, _ in INCIDENT_COLUMNS]
     last = max(len(rows) + 1, 2)
     use_case_range = "'All Incidents'!${0}$2:${0}${1}".format(
-        get_column_letter(names.index("Use Case") + 1), last
+        column_letter(names.index("Use Case") + 1), last
     )
     verdict_range = "'All Incidents'!${0}$2:${0}${1}".format(
-        get_column_letter(names.index("Verdict") + 1), last
+        column_letter(names.index("Verdict") + 1), last
     )
 
-    sheet["A1"] = "WAF Use Case Fidelity Report"
-    sheet["A1"].font = Font(bold=True, size=14)
-    sheet["A2"] = "Period: {} to {}".format(start_day, end_day)
-    sheet["A3"] = "Generated: {}".format(
-        datetime.now().strftime("%Y-%m-%d %H:%M")
-    )
+    sheet.set(1, 1, "WAF Use Case Fidelity Report", S_TITLE)
+    sheet.set(2, 1, "Period: {} to {}".format(start_day, end_day))
+    sheet.set(3, 1, "Generated: {}".format(
+        datetime.now().strftime("%Y-%m-%d %H:%M")))
 
     header_row = 5
     headers = ["Use Case", "Total Incidents", TRUE_POSITIVE,
                FALSE_POSITIVE, "Fidelity Rate"]
     for col, name in enumerate(headers, start=1):
-        sheet.cell(row=header_row, column=col, value=name)
-    style_header(sheet, header_row, len(headers))
+        sheet.set(header_row, col, name, S_HEADER)
 
     report_use_cases = list(use_cases)
     if any(r["Use Case"] == "Unmapped" for r in rows):
@@ -407,48 +603,40 @@ def write_fidelity_sheet(sheet, rows, use_cases, start_day, end_day):
     first = header_row + 1
     for offset, name in enumerate(report_use_cases):
         r = first + offset
-        sheet.cell(row=r, column=1, value=name)
-        sheet.cell(row=r, column=2, value=(
-            "=SUMPRODUCT(--({}=$A{}))".format(use_case_range, r)
-        ))
-        sheet.cell(row=r, column=3, value=(
-            '=SUMPRODUCT(({}=$A{})*({}="{}"))'.format(
-                use_case_range, r, verdict_range, TRUE_POSITIVE)
-        ))
-        sheet.cell(row=r, column=4, value="=B{0}-C{0}".format(r))
-        sheet.cell(row=r, column=5, value='=IF(B{0}=0,"N/A",C{0}/B{0})'.format(r))
+        sheet.set(r, 1, name)
+        sheet.set(r, 2, Formula(
+            "SUMPRODUCT(--({}=$A{}))".format(use_case_range, r)))
+        sheet.set(r, 3, Formula(
+            'SUMPRODUCT(({}=$A{})*({}="{}"))'.format(
+                use_case_range, r, verdict_range, TRUE_POSITIVE)))
+        sheet.set(r, 4, Formula("B{0}-C{0}".format(r)))
+        sheet.set(r, 5, Formula('IF(B{0}=0,"N/A",C{0}/B{0})'.format(r)),
+                  S_PERCENT)
 
     total = first + len(report_use_cases)
-    sheet.cell(row=total, column=1, value="Overall")
+    sheet.set(total, 1, "Overall", S_BOLD)
     for col in (2, 3, 4):
-        letter = get_column_letter(col)
-        sheet.cell(row=total, column=col, value="=SUM({0}{1}:{0}{2})".format(
-            letter, first, total - 1))
-    sheet.cell(row=total, column=5,
-               value='=IF(B{0}=0,"N/A",C{0}/B{0})'.format(total))
-    for col in range(1, 6):
-        sheet.cell(row=total, column=col).font = Font(bold=True)
+        letter = column_letter(col)
+        sheet.set(total, col, Formula("SUM({0}{1}:{0}{2})".format(
+            letter, first, total - 1)), S_BOLD)
+    sheet.set(total, 5, Formula('IF(B{0}=0,"N/A",C{0}/B{0})'.format(total)),
+              S_BOLD_PERCENT)
 
-    for r in range(first, total + 1):
-        sheet.cell(row=r, column=5).number_format = "0.00%"
-
-    note = total + 2
-    sheet.cell(row=note, column=1, value=(
+    sheet.set(total + 2, 1, (
         "True Positive = analyst comment says the IOC was blocked. "
         "Fidelity Rate = True Positive / Total Incidents."
-    )).font = Font(italic=True, color="595959")
+    ), S_NOTE)
 
-    for col, width in zip("ABCDE", (40, 16, 15, 15, 14)):
-        sheet.column_dimensions[col].width = width
+    for col, width in enumerate((40, 16, 15, 15, 14), start=1):
+        sheet.widths[col] = width
+    return sheet
 
 
 def save_report(rows, use_cases, start_day, end_day, path):
-    workbook = Workbook()
-    write_incidents_sheet(workbook.active, rows)
-    write_fidelity_sheet(
-        workbook.create_sheet("Fidelity"), rows, use_cases, start_day, end_day
-    )
-    workbook.save(path)
+    write_xlsx(path, [
+        build_incidents_sheet(rows),
+        build_fidelity_sheet(rows, use_cases, start_day, end_day),
+    ])
 
 
 def print_summary(rows, use_cases):
@@ -535,16 +723,13 @@ def main():
         "Remedy password for {}: ".format(remedy.REMEDY_USERNAME)
     )
 
-    if not remedy.VERIFY_TLS:
-        requests.packages.urllib3.disable_warnings()
-
     print("Searching {} WAF use case(s), {} to {} ...".format(
         len(use_cases), start_day, end_day))
 
     try:
         with remedy.RemedyClient(
             remedy.REMEDY_URL, remedy.REMEDY_USERNAME, password,
-            remedy.VERIFY_TLS,
+            remedy.VERIFY_TLS, remedy.CA_BUNDLE,
         ) as client:
             incidents = fetch_incidents(client, use_cases, start_day, end_day)
             print("Found {} incident(s). Reading comments ...".format(
