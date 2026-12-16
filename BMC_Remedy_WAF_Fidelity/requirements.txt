@@ -1,0 +1,3 @@
+requests>=2.25
+openpyxl>=3.0
+tzdata; platform_system == "Windows"

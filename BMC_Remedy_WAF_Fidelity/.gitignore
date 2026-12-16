@@ -1,0 +1,4 @@
+# generated reports / raw exports
+*.xlsx
+*_raw*.json
+__pycache__/
