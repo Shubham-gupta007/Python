@@ -122,7 +122,6 @@ VERIFY_TLS = os.environ.get(
 LOGIN_PATH = "/api/jwt/login"
 LOGOUT_PATH = "/api/jwt/logout"
 INCIDENT_FORM = "HPD:Help Desk"
-ENTRY_PATH = "/api/arsys/v1/entry/" + INCIDENT_FORM
 
 # Fields pulled for every incident.
 INCIDENT_FIELDS = [
@@ -367,19 +366,19 @@ class RemedyClient:
     # INCIDENT LOOKUP
     # --------------------------------------------------------
 
-    def _query_batch(self, incident_ids):
-        qualification = " OR ".join(
-            "'Incident Number'=\"{}\"".format(i.replace('"', '""'))
-            for i in incident_ids
-        )
+    def query_entries(self, form, qualification, fields, page_size=100):
+        """
+        Run an AR qualification against any form and return the
+        "values" dict of every matching entry, following paging.
+        """
 
         params = {
             "q": qualification,
-            "fields": "values({})".format(",".join(INCIDENT_FIELDS)),
-            "limit": len(incident_ids),
+            "fields": "values({})".format(",".join(fields)),
+            "limit": page_size,
         }
 
-        url = self.base_url + ENTRY_PATH
+        url = self.base_url + "/api/arsys/v1/entry/" + form
         entries = []
 
         while url:
@@ -391,6 +390,17 @@ class RemedyClient:
             params = None
 
         return [entry.get("values", {}) for entry in entries]
+
+    def _query_batch(self, incident_ids):
+        qualification = " OR ".join(
+            "'Incident Number'=\"{}\"".format(i.replace('"', '""'))
+            for i in incident_ids
+        )
+
+        return self.query_entries(
+            INCIDENT_FORM, qualification, INCIDENT_FIELDS,
+            page_size=len(incident_ids),
+        )
 
     def get_incident_statuses(self, incident_ids):
         """
