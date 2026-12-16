@@ -15,10 +15,11 @@ blocking an IOC (and the other analyst actions), and write an Excel workbook:
   * "Comments Detail" - one row per comment with the exact phrases that were
                         counted, so the numbers can be audited.
 
+Uses ONLY the Python standard library (Python 3.8+) - nothing to pip install.
+HTTP is done with urllib, and the .xlsx file is written directly with zipfile.
+
 Quick start
 -----------
-    pip install -r requirements.txt
-
     # Live run (password is prompted for, or read from REMEDY_PASSWORD)
     python waf_fidelity_report.py --url https://remedy.mycorp.com:8443 \
         --user my.user --from 2026-01-01 --to 2026-12-31
@@ -34,29 +35,26 @@ from __future__ import annotations
 
 import argparse
 import getpass
+import http.client
 import json
 import logging
 import os
 import random
 import re
+import ssl
 import sys
 import time
+import urllib.error
+import urllib.request
+import zipfile
 from collections import Counter, defaultdict
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta, timezone
 from urllib.parse import quote, urlencode
 
-import requests
-from openpyxl import Workbook
-from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
-from openpyxl.formatting.rule import CellIsRule
-from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
-from openpyxl.utils import get_column_letter
-from openpyxl.worksheet.datavalidation import DataValidation
-
 try:
     from zoneinfo import ZoneInfo
-except ImportError:  # Python < 3.9
+except ImportError:  # Python 3.8
     ZoneInfo = None
 
 log = logging.getLogger("waf_fidelity")
@@ -73,7 +71,7 @@ AUTH_STRING = ""             # optional "authString" sent at login (rarely neede
 REQUEST_TIMEOUT = 120        # seconds per HTTP request
 PAGE_SIZE = 500              # entries per REST page (keep <= server "Max Entries Returned")
 WORKLOG_BATCH_SIZE = 40      # incident numbers per work-log query
-MAX_RETRIES = 3              # retries for timeouts / 429 / 502 / 503 / 504
+MAX_RETRIES = 3              # retries for network errors / 429 / 502 / 503 / 504
 
 # --- Forms ---------------------------------------------------------------------
 INCIDENT_FORM = "HPD:Help Desk"     # or "HPD:IncidentInterface"
@@ -96,7 +94,7 @@ EXTRA_QUALIFICATION = ""     # ANDed with the search, e.g. """'Assigned Group' =
 CUSTOM_QUALIFICATION = ""    # if set, REPLACES the keyword search entirely
 DATE_FIELD = "Submit Date"   # field used by --from / --to
 DATE_QUAL_FORMAT = "epoch"   # "epoch" (seconds) or a strftime format, e.g. "%m/%d/%Y %H:%M:%S"
-TIMEZONE = "UTC"             # dates in Excel and --from/--to, e.g. "Asia/Kolkata"
+TIMEZONE = "UTC"             # "UTC", an offset like "+05:30", or a zone name like "Asia/Kolkata"
 
 # --- Incident columns written to Excel ---------------------------------------------
 INCIDENT_ID_FIELD = "Incident Number"
@@ -335,29 +333,38 @@ class ActionAnalyzer:
 
 
 # =============================================================================
-# BMC Remedy AR System REST client
+# BMC Remedy AR System REST client (urllib)
 # =============================================================================
 
 class RemedyError(RuntimeError):
     pass
 
 
-def _ar_error_text(resp: requests.Response) -> str:
-    """Readable message from an AR System REST error response."""
+_NETWORK_ERRORS = (OSError, http.client.HTTPException)   # URLError, SSL errors, timeouts, resets
+
+
+def _ar_error_text(text: str) -> str:
+    """Readable message from an AR System REST error response body."""
     try:
-        body = resp.json()
+        body = json.loads(text)
         items = body if isinstance(body, list) else [body]
         msgs = []
         for it in items:
             if isinstance(it, dict):
-                text = " ".join(str(it.get(k, "")) for k in ("messageText", "messageAppendedText")).strip()
+                msg = " ".join(str(it.get(k) or "") for k in ("messageText", "messageAppendedText")).strip()
                 num = it.get("messageNumber")
-                msgs.append(f"[{num}] {text}" if num is not None else text)
+                msgs.append(f"[{num}] {msg}" if num is not None else msg)
         if msgs:
             return "; ".join(msgs)
     except ValueError:
         pass
-    return (resp.text or "").strip()[:500]
+    return (text or "").strip()[:500]
+
+
+def _network_hint(exc: Exception) -> str:
+    if "CERTIFICATE_VERIFY_FAILED" in str(exc):
+        return " (TLS certificate not trusted - use --ca-bundle <your-corp-ca.pem>)"
+    return ""
 
 
 def ar_string(value: str) -> str:
@@ -377,37 +384,62 @@ class RemedyClient:
         self._password = password
         self._auth_string = auth_string
         self.timeout = timeout
-        self.session = requests.Session()
-        self.session.verify = verify
-        self.session.headers["Accept"] = "application/json"
+        if verify is False:
+            ctx = ssl.create_default_context()
+            ctx.check_hostname = False
+            ctx.verify_mode = ssl.CERT_NONE
+        elif isinstance(verify, str):
+            ctx = ssl.create_default_context(cafile=verify)
+        else:
+            ctx = ssl.create_default_context()
+        # build_opener keeps the default ProxyHandler, so HTTPS_PROXY / NO_PROXY are honoured
+        self._opener = urllib.request.build_opener(urllib.request.HTTPSHandler(context=ctx))
         self._token = None
+
+    def _send(self, method: str, path: str, body: bytes | None = None,
+              content_type: str | None = None) -> tuple[int, str]:
+        """HTTP request -> (status, body text). Network failures raise OSError/HTTPException."""
+        headers = {"Accept": "application/json"}
+        if self._token:
+            headers["Authorization"] = f"AR-JWT {self._token}"
+        if content_type:
+            headers["Content-Type"] = content_type
+        req = urllib.request.Request(self.base_url + path, data=body, headers=headers, method=method)
+        try:
+            with self._opener.open(req, timeout=self.timeout) as resp:
+                return resp.status, resp.read().decode("utf-8", "replace")
+        except urllib.error.HTTPError as err:          # non-2xx response: return it, don't raise
+            try:
+                text = err.read().decode("utf-8", "replace")
+            except Exception:
+                text = ""
+            return err.code, text
 
     # -- session ------------------------------------------------------------------
     def login(self) -> None:
         data = {"username": self._username, "password": self._password}
         if self._auth_string:
             data["authString"] = self._auth_string
-        self.session.headers.pop("Authorization", None)
+        self._token = None
         try:
-            resp = self.session.post(f"{self.base_url}/api/jwt/login", data=data, timeout=self.timeout)
-        except requests.RequestException as exc:
-            raise RemedyError(f"Cannot reach Remedy at {self.base_url}: {exc}") from exc
-        if resp.status_code != 200 or not resp.text.strip():
-            raise RemedyError(f"Login failed (HTTP {resp.status_code}): {_ar_error_text(resp)}")
-        self._token = resp.text.strip()
-        self.session.headers["Authorization"] = f"AR-JWT {self._token}"
+            status, text = self._send("POST", "/api/jwt/login", urlencode(data).encode("utf-8"),
+                                      "application/x-www-form-urlencoded")
+        except _NETWORK_ERRORS as exc:
+            raise RemedyError(f"Cannot reach Remedy at {self.base_url}: {exc}{_network_hint(exc)}") from exc
+        if status != 200 or not text.strip():
+            raise RemedyError(f"Login failed (HTTP {status}): {_ar_error_text(text)}")
+        self._token = text.strip()
         log.info("Logged in to Remedy as %s", self._username)
 
     def logout(self) -> None:
         if not self._token:
             return
         try:
-            self.session.post(f"{self.base_url}/api/jwt/logout", timeout=self.timeout)
-        except requests.RequestException:
+            self._send("POST", "/api/jwt/logout", b"")
+        except _NETWORK_ERRORS:
             pass
         finally:
             self._token = None
-            self.session.headers.pop("Authorization", None)
 
     def __enter__(self):
         self.login()
@@ -418,30 +450,34 @@ class RemedyClient:
 
     # -- queries ------------------------------------------------------------------
     def _get_json(self, path: str, params: dict) -> dict:
-        url = f"{self.base_url}{path}?{urlencode(params, quote_via=quote, safe='')}"
+        url = f"{path}?{urlencode(params, quote_via=quote, safe='')}"
         relogged = False
         attempt = 0
         while True:
             try:
-                resp = self.session.get(url, timeout=self.timeout)
-            except (requests.ConnectionError, requests.Timeout) as exc:
+                status, text = self._send("GET", url)
+            except _NETWORK_ERRORS as exc:
                 if attempt >= MAX_RETRIES:
-                    raise RemedyError(f"Request failed after {attempt + 1} attempts: {exc}") from exc
+                    raise RemedyError(f"Request failed after {attempt + 1} attempts: {exc}"
+                                      f"{_network_hint(exc)}") from exc
                 attempt += 1
                 time.sleep(2 ** attempt)
                 continue
-            if resp.status_code == 401 and not relogged:      # JWT expired on a long export
+            if status == 401 and not relogged:        # JWT expired on a long export
                 log.info("Remedy session expired - logging in again")
                 self.login()
                 relogged = True
                 continue
-            if resp.status_code in (429, 502, 503, 504) and attempt < MAX_RETRIES:
+            if status in (429, 502, 503, 504) and attempt < MAX_RETRIES:
                 attempt += 1
                 time.sleep(2 ** attempt)
                 continue
-            if resp.status_code != 200:
-                raise RemedyError(f"GET {path} failed (HTTP {resp.status_code}): {_ar_error_text(resp)}")
-            return resp.json()
+            if status != 200:
+                raise RemedyError(f"GET {path} failed (HTTP {status}): {_ar_error_text(text)}")
+            try:
+                return json.loads(text)
+            except ValueError as exc:
+                raise RemedyError(f"GET {path} did not return JSON: {text[:200]!r}") from exc
 
     def iter_entries(self, form: str, qualification: str, fields: list[str],
                      sort: str | None = None, page_size: int | None = None):
@@ -554,7 +590,7 @@ def to_local_dt(value, tz) -> datetime | None:
     """AR REST date value (ISO 8601 string or epoch) -> naive datetime in `tz`."""
     if value in (None, ""):
         return None
-    if isinstance(value, (int, float)):
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
         dt = datetime.fromtimestamp(value, timezone.utc)
     elif isinstance(value, str) and _ISO_DT_RE.match(value.strip()):
         s = value.strip()
@@ -682,47 +718,299 @@ def build_records(raw: dict, analyzer: ActionAnalyzer, tz, keywords: list[str],
 
 
 # =============================================================================
-# Excel output
+# Minimal .xlsx writer (standard library only: zipfile + SpreadsheetML XML)
+# =============================================================================
+
+class Formula(str):
+    """A cell formula, e.g. Formula("=SUM(A1:A9)"). Plain str values are always written as text."""
+
+
+@dataclass(frozen=True)
+class Style:
+    bold: bool = False
+    italic: bool = False
+    size: int = 11
+    color: str = ""          # font colour  "RRGGBB"
+    fill: str = ""           # background   "RRGGBB"
+    border: bool = False     # thin grey border on all sides
+    halign: str = ""         # "left" / "center" / "right"
+    valign: str = ""         # "top" / "center" / "bottom"
+    wrap: bool = False
+    indent: int = 0
+    num_fmt: str = ""        # e.g. "0.0%", "#,##0", "yyyy-mm-dd hh:mm"
+
+
+_NS_MAIN = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+_NS_REL = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+_NS_PKG_REL = "http://schemas.openxmlformats.org/package/2006/relationships"
+_XML_DECL = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
+_XML_ILLEGAL_RE = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff￾￿]")
+_EXCEL_EPOCH = datetime(1899, 12, 30)
+DATE_FMT = "yyyy-mm-dd hh:mm"
+
+
+def _xml(value) -> str:
+    """Escape text for XML and drop characters XML cannot contain."""
+    s = _XML_ILLEGAL_RE.sub("", str(value))
+    return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace('"', "&quot;")
+
+
+def col_letter(n: int) -> str:
+    """1 -> A, 27 -> AA."""
+    s = ""
+    while n:
+        n, r = divmod(n - 1, 26)
+        s = chr(65 + r) + s
+    return s
+
+
+def excel_serial(value) -> float:
+    """datetime/date -> Excel serial day number."""
+    if isinstance(value, datetime):
+        return (value.replace(tzinfo=None) - _EXCEL_EPOCH).total_seconds() / 86400
+    return float((value - _EXCEL_EPOCH.date()).days)
+
+
+class XlsxSheet:
+    def __init__(self, name: str):
+        self.name = re.sub(r"[\[\]:*?/\\]", "_", name)[:31]
+        self.cells: dict = {}            # (row, col) -> (value, Style | None)
+        self.col_widths: dict = {}       # col -> width
+        self.row_heights: dict = {}      # row -> height in points
+        self.freeze = ""                 # top-left cell of the scrolling area, e.g. "B2"
+        self.autofilter = ""             # e.g. "A1:K50"
+        self.validations: list = []      # (sqref, "Yes,No") drop-down lists
+        self.highlights: list = []       # (sqref, value, fill) conditional fill when cell == value
+
+    def set(self, row: int, col: int, value=None, style: Style | None = None):
+        self.cells[(row, col)] = (value, style)
+
+
+class _StyleTable:
+    _BUILTIN_FMT = {"General": 0, "0": 1, "0.00": 2, "#,##0": 3, "#,##0.00": 4, "0%": 9, "0.00%": 10}
+
+    def __init__(self):
+        self.fonts = [(False, False, 11, "")]
+        self.fills = ["none", "gray125"]           # the two fills Excel requires first
+        self.borders = [False, True]
+        self.num_fmts: dict = {}
+        self.xfs: list = [None]
+        self._xf_index: dict = {None: 0}
+        self.dxfs: list = []
+
+    def xf(self, style: Style | None) -> int:
+        if style not in self._xf_index:
+            font = (style.bold, style.italic, style.size, style.color)
+            if font not in self.fonts:
+                self.fonts.append(font)
+            if style.fill and style.fill not in self.fills:
+                self.fills.append(style.fill)
+            if style.num_fmt and style.num_fmt not in self._BUILTIN_FMT and style.num_fmt not in self.num_fmts:
+                self.num_fmts[style.num_fmt] = 164 + len(self.num_fmts)
+            self.xfs.append(style)
+            self._xf_index[style] = len(self.xfs) - 1
+        return self._xf_index[style]
+
+    def dxf(self, fill: str) -> int:
+        self.dxfs.append(fill)
+        return len(self.dxfs) - 1
+
+    def _fmt_id(self, code: str) -> int:
+        return self._BUILTIN_FMT.get(code, self.num_fmts.get(code, 0)) if code else 0
+
+    def xml(self) -> str:
+        out = [_XML_DECL, f'<styleSheet xmlns="{_NS_MAIN}">']
+        if self.num_fmts:
+            out.append(f'<numFmts count="{len(self.num_fmts)}">')
+            out += [f'<numFmt numFmtId="{i}" formatCode="{_xml(code)}"/>' for code, i in self.num_fmts.items()]
+            out.append("</numFmts>")
+        out.append(f'<fonts count="{len(self.fonts)}">')
+        for bold, italic, size, color in self.fonts:
+            out.append("<font>" + ("<b/>" if bold else "") + ("<i/>" if italic else "")
+                       + f'<sz val="{size}"/>' + (f'<color rgb="FF{color}"/>' if color else "")
+                       + '<name val="Calibri"/><family val="2"/></font>')
+        out.append("</fonts>")
+        out.append(f'<fills count="{len(self.fills)}">'
+                   '<fill><patternFill patternType="none"/></fill>'
+                   '<fill><patternFill patternType="gray125"/></fill>')
+        out += [f'<fill><patternFill patternType="solid"><fgColor rgb="FF{rgb}"/><bgColor indexed="64"/>'
+                f'</patternFill></fill>' for rgb in self.fills[2:]]
+        out.append("</fills>")
+        thin = "".join(f'<{side} style="thin"><color rgb="FFBFBFBF"/></{side}>'
+                       for side in ("left", "right", "top", "bottom"))
+        out.append('<borders count="2"><border><left/><right/><top/><bottom/><diagonal/></border>'
+                   f"<border>{thin}<diagonal/></border></borders>")
+        out.append('<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>')
+        out.append(f'<cellXfs count="{len(self.xfs)}">')
+        for st in self.xfs:
+            if st is None:
+                out.append('<xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>')
+                continue
+            font = self.fonts.index((st.bold, st.italic, st.size, st.color))
+            fill = self.fills.index(st.fill) if st.fill else 0
+            border = 1 if st.border else 0
+            align = "".join([f' horizontal="{st.halign}"' if st.halign else "",
+                             f' vertical="{st.valign}"' if st.valign else "",
+                             ' wrapText="1"' if st.wrap else "",
+                             f' indent="{st.indent}"' if st.indent else ""])
+            out.append(f'<xf numFmtId="{self._fmt_id(st.num_fmt)}" fontId="{font}" fillId="{fill}" '
+                       f'borderId="{border}" xfId="0" applyNumberFormat="1" applyFont="1" applyFill="1" '
+                       f'applyBorder="1"' + (f' applyAlignment="1"><alignment{align}/></xf>' if align else "/>"))
+        out.append("</cellXfs>")
+        out.append('<cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles>')
+        out.append(f'<dxfs count="{len(self.dxfs)}">')
+        out += [f'<dxf><fill><patternFill><bgColor rgb="FF{rgb}"/></patternFill></fill></dxf>' for rgb in self.dxfs]
+        out.append("</dxfs></styleSheet>")
+        return "".join(out)
+
+
+class XlsxWorkbook:
+    def __init__(self):
+        self.sheets: list[XlsxSheet] = []
+
+    def add_sheet(self, name: str) -> XlsxSheet:
+        sheet = XlsxSheet(name)
+        self.sheets.append(sheet)
+        return sheet
+
+    @staticmethod
+    def _cell_xml(ref: str, value, style: Style | None, styles: _StyleTable) -> str:
+        if isinstance(value, (datetime, date)) and not (style and style.num_fmt):
+            style = replace(style or Style(), num_fmt=DATE_FMT if isinstance(value, datetime) else "yyyy-mm-dd")
+        s = styles.xf(style)
+        attr = f' r="{ref}"' + (f' s="{s}"' if s else "")
+        if value is None or (isinstance(value, str) and value == ""):
+            return f"<c{attr}/>"
+        if isinstance(value, Formula):
+            return f"<c{attr}><f>{_xml(value.lstrip('='))}</f></c>"
+        if isinstance(value, bool):
+            return f'<c{attr} t="b"><v>{int(value)}</v></c>'
+        if isinstance(value, (int, float)) and value == value and abs(value) != float("inf"):
+            return f"<c{attr}><v>{value!r}</v></c>"
+        if isinstance(value, (datetime, date)):
+            return f"<c{attr}><v>{excel_serial(value)!r}</v></c>"
+        return f'<c{attr} t="inlineStr"><is><t xml:space="preserve">{_xml(value)}</t></is></c>'
+
+    def _sheet_xml(self, index: int, sh: XlsxSheet, styles: _StyleTable) -> str:
+        max_row = max((r for r, _ in sh.cells), default=1)
+        max_col = max((c for _, c in sh.cells), default=1)
+        out = [_XML_DECL, f'<worksheet xmlns="{_NS_MAIN}" xmlns:r="{_NS_REL}">',
+               f'<dimension ref="A1:{col_letter(max_col)}{max_row}"/>']
+        selected = ' tabSelected="1"' if index == 0 else ""
+        out.append(f'<sheetViews><sheetView workbookViewId="0"{selected}>')
+        if sh.freeze:
+            m = re.match(r"([A-Z]+)(\d+)$", sh.freeze)
+            xs = sum((ord(ch) - 64) * 26 ** i for i, ch in enumerate(reversed(m.group(1)))) - 1
+            ys = int(m.group(2)) - 1
+            pane = "bottomRight" if xs and ys else ("bottomLeft" if ys else "topRight")
+            split = (f' xSplit="{xs}"' if xs else "") + (f' ySplit="{ys}"' if ys else "")
+            out.append(f'<pane{split} topLeftCell="{sh.freeze}" activePane="{pane}" state="frozen"/>'
+                       f'<selection pane="{pane}" activeCell="{sh.freeze}" sqref="{sh.freeze}"/>')
+        out.append("</sheetView></sheetViews>")
+        if sh.col_widths:
+            out.append("<cols>" + "".join(f'<col min="{c}" max="{c}" width="{w}" customWidth="1"/>'
+                                          for c, w in sorted(sh.col_widths.items())) + "</cols>")
+        rows = defaultdict(list)
+        for (r, c), cell in sh.cells.items():
+            rows[r].append((c, cell))
+        out.append("<sheetData>")
+        for r in sorted(set(rows) | set(sh.row_heights)):
+            ht = sh.row_heights.get(r)
+            out.append(f'<row r="{r}"' + (f' ht="{ht}" customHeight="1"' if ht else "") + ">")
+            for c, (value, style) in sorted(rows.get(r, []), key=lambda x: x[0]):
+                out.append(self._cell_xml(f"{col_letter(c)}{r}", value, style, styles))
+            out.append("</row>")
+        out.append("</sheetData>")
+        if sh.autofilter:
+            out.append(f'<autoFilter ref="{sh.autofilter}"/>')
+        for priority, (sqref, value, fill) in enumerate(sh.highlights, 1):
+            out.append(f'<conditionalFormatting sqref="{sqref}"><cfRule type="cellIs" '
+                       f'dxfId="{styles.dxf(fill)}" priority="{priority}" operator="equal">'
+                       f'<formula>{_xml(chr(34) + value + chr(34))}</formula></cfRule></conditionalFormatting>')
+        if sh.validations:
+            out.append(f'<dataValidations count="{len(sh.validations)}">')
+            out += [f'<dataValidation type="list" allowBlank="1" showErrorMessage="1" sqref="{sqref}">'
+                    f'<formula1>{_xml(chr(34) + choices + chr(34))}</formula1></dataValidation>'
+                    for sqref, choices in sh.validations]
+            out.append("</dataValidations>")
+        out.append('<pageMargins left="0.7" right="0.7" top="0.75" bottom="0.75" header="0.3" footer="0.3"/>')
+        out.append("</worksheet>")
+        return "".join(out)
+
+    def save(self, path: str) -> None:
+        styles = _StyleTable()
+        sheet_xml = [self._sheet_xml(i, sh, styles) for i, sh in enumerate(self.sheets)]  # registers styles
+        n = len(self.sheets)
+        content_types = (
+            _XML_DECL + '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+            '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+            '<Default Extension="xml" ContentType="application/xml"/>'
+            '<Override PartName="/xl/workbook.xml" '
+            'ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>'
+            + "".join(f'<Override PartName="/xl/worksheets/sheet{i}.xml" '
+                      'ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>'
+                      for i in range(1, n + 1))
+            + '<Override PartName="/xl/styles.xml" '
+            'ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/></Types>')
+        root_rels = (_XML_DECL + f'<Relationships xmlns="{_NS_PKG_REL}"><Relationship Id="rId1" '
+                     f'Type="{_NS_REL}/officeDocument" Target="xl/workbook.xml"/></Relationships>')
+        filters = ""
+        for i, sh in enumerate(self.sheets):
+            if sh.autofilter:
+                sheet_ref = "'" + sh.name.replace("'", "''") + "'"
+                cell_range = re.sub(r"([A-Z]+)(\d+)", r"$\1$\2", sh.autofilter)
+                filters += (f'<definedName name="_xlnm._FilterDatabase" localSheetId="{i}" hidden="1">'
+                            f"{_xml(sheet_ref)}!{cell_range}</definedName>")
+        workbook = (
+            _XML_DECL + f'<workbook xmlns="{_NS_MAIN}" xmlns:r="{_NS_REL}">'
+            '<bookViews><workbookView activeTab="0"/></bookViews><sheets>'
+            + "".join(f'<sheet name="{_xml(sh.name)}" sheetId="{i}" r:id="rId{i}"/>'
+                      for i, sh in enumerate(self.sheets, 1))
+            + "</sheets>" + (f"<definedNames>{filters}</definedNames>" if filters else "")
+            + '<calcPr calcId="191029" fullCalcOnLoad="1"/></workbook>')
+        workbook_rels = (
+            _XML_DECL + f'<Relationships xmlns="{_NS_PKG_REL}">'
+            + "".join(f'<Relationship Id="rId{i}" Type="{_NS_REL}/worksheet" Target="worksheets/sheet{i}.xml"/>'
+                      for i in range(1, n + 1))
+            + f'<Relationship Id="rId{n + 1}" Type="{_NS_REL}/styles" Target="styles.xml"/></Relationships>')
+
+        with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
+            z.writestr("[Content_Types].xml", content_types)
+            z.writestr("_rels/.rels", root_rels)
+            z.writestr("xl/workbook.xml", workbook)
+            z.writestr("xl/_rels/workbook.xml.rels", workbook_rels)
+            z.writestr("xl/styles.xml", styles.xml())
+            for i, xml in enumerate(sheet_xml, 1):
+                z.writestr(f"xl/worksheets/sheet{i}.xml", xml)
+
+
+# =============================================================================
+# Excel report
 # =============================================================================
 
 SHEET_INCIDENTS = "WAF Incidents"
 SHEET_FIDELITY = "Fidelity Rate"
 SHEET_COMMENTS = "Comments Detail"
 
-FONT_HEADER = Font(bold=True, color="FFFFFF")
-FILL_HEADER = PatternFill("solid", fgColor="1F3864")
-FILL_CALC = PatternFill("solid", fgColor="375623")
-FILL_SECTION = PatternFill("solid", fgColor="D9E1F2")
-FILL_INPUT = PatternFill("solid", fgColor="FFF2CC")
-FILL_KPI = PatternFill("solid", fgColor="E2EFDA")
-FILL_YES = PatternFill("solid", fgColor="C6EFCE")
-BORDER = Border(*(Side(style="thin", color="BFBFBF"),) * 4)
-WRAP_TOP = Alignment(wrap_text=True, vertical="top")
-TOP = Alignment(vertical="top")
-DATE_FMT = "yyyy-mm-dd hh:mm"
+ST_HEADER = Style(bold=True, color="FFFFFF", fill="1F3864", border=True, halign="center", valign="center", wrap=True)
+ST_HEADER_CALC = replace(ST_HEADER, fill="375623")
+ST_CELL = Style(border=True, valign="top")
+ST_CELL_WRAP = replace(ST_CELL, wrap=True)
+ST_BORDER = Style(border=True)
+ST_SECTION = Style(bold=True, size=12, color="1F3864", fill="D9E1F2")
+ST_SECTION_FILL = Style(fill="D9E1F2")
 
 
-def _put(cell, value):
-    """Write data safely: strip illegal chars, respect the cell limit, never create formulas."""
-    if isinstance(value, str):
-        value = ILLEGAL_CHARACTERS_RE.sub("", value)
-        if len(value) > EXCEL_CELL_LIMIT:
-            value = value[:EXCEL_CELL_LIMIT] + f"\n... [truncated - see '{SHEET_COMMENTS}' sheet]"
-    cell.value = value
-    if isinstance(value, str) and value.startswith("="):
-        cell.data_type = "s"
-    elif isinstance(value, datetime):
-        cell.number_format = DATE_FMT
-    return cell
+def _safe(value):
+    """Keep cell text within Excel's per-cell limit."""
+    if isinstance(value, str) and not isinstance(value, Formula) and len(value) > EXCEL_CELL_LIMIT:
+        return value[:EXCEL_CELL_LIMIT] + f"\n... [truncated - see '{SHEET_COMMENTS}' sheet]"
+    return value
 
 
-def _header(ws, row: int, headers, fills=None):
+def _header(ws: XlsxSheet, row: int, headers, styles=None):
     for col, text in enumerate(headers, 1):
-        c = ws.cell(row=row, column=col, value=text)
-        c.font = FONT_HEADER
-        c.fill = (fills[col - 1] if fills else FILL_HEADER)
-        c.alignment = Alignment(wrap_text=True, vertical="center", horizontal="center")
-        c.border = BORDER
+        ws.set(row, col, text, styles[col - 1] if styles else ST_HEADER)
 
 
 def _format_comments(comments: list[Comment]) -> str:
@@ -734,7 +1022,8 @@ def _format_comments(comments: list[Comment]) -> str:
     return "\n\n".join(blocks)
 
 
-def _write_incidents_sheet(ws, records: list[IncidentRecord], analyzer: ActionAnalyzer) -> tuple[dict, int]:
+def _write_incidents_sheet(ws: XlsxSheet, records: list[IncidentRecord],
+                           analyzer: ActionAnalyzer) -> tuple[dict, int]:
     cols = []   # (key, header, width, kind)
     cols += [(f"field:{f}", h, w, "field") for f, h, w in INCIDENT_COLUMNS]
     cols += [("month", "Month", 10, "calc"),
@@ -748,13 +1037,13 @@ def _write_incidents_sheet(ws, records: list[IncidentRecord], analyzer: ActionAn
     cols += [(f"field:{f}", h, w, "text") for f, h, w in INCIDENT_TEXT_COLUMNS]
     cols.append(("comments", "All Comments (Work Notes)", 90, "text"))
 
-    letters = {key: get_column_letter(i) for i, (key, _, _, _) in enumerate(cols, 1)}
+    letters = {key: col_letter(i) for i, (key, _, _, _) in enumerate(cols, 1)}
     letters["id"] = letters.get(f"field:{INCIDENT_ID_FIELD}", "A")
 
-    _header(ws, 1, [h for _, h, _, _ in cols], [FILL_CALC if k == "calc" else FILL_HEADER for *_, k in cols])
-    ws.row_dimensions[1].height = 45
+    _header(ws, 1, [h for _, h, _, _ in cols], [ST_HEADER_CALC if k == "calc" else ST_HEADER for *_, k in cols])
+    ws.row_heights[1] = 45
     for i, (_, _, width, _) in enumerate(cols, 1):
-        ws.column_dimensions[get_column_letter(i)].width = width
+        ws.col_widths[i] = width
 
     for r, rec in enumerate(records, 2):
         for i, (key, _, _, kind) in enumerate(cols, 1):
@@ -774,28 +1063,26 @@ def _write_incidents_sheet(ws, records: list[IncidentRecord], analyzer: ActionAn
                 value = rec.excluded.get(analyzer.block_label, 0)
             else:  # comments
                 value = _format_comments(rec.comments)
-            cell = _put(ws.cell(row=r, column=i), value)
-            cell.alignment = WRAP_TOP if kind == "text" or key == "field:Description" else TOP
-            cell.border = BORDER
-        ws.row_dimensions[r].height = 60
+            wrap = kind == "text" or key == "field:Description"
+            ws.set(r, i, _safe(value), ST_CELL_WRAP if wrap else ST_CELL)
+        ws.row_heights[r] = 60
 
     last_row = max(len(records) + 1, 2)
-    ws.freeze_panes = "B2"
-    ws.auto_filter.ref = f"A1:{get_column_letter(len(cols))}{last_row}"
-    ws.conditional_formatting.add(f"{letters['blocked']}2:{letters['blocked']}{last_row}",
-                                  CellIsRule(operator="equal", formula=['"Yes"'], fill=FILL_YES))
+    ws.freeze = "B2"
+    ws.autofilter = f"A1:{col_letter(len(cols))}{last_row}"
+    ws.highlights.append((f"{letters['blocked']}2:{letters['blocked']}{last_row}", "Yes", "C6EFCE"))
     return letters, last_row
 
 
-def _write_comments_sheet(ws, records: list[IncidentRecord], analyzer: ActionAnalyzer):
+def _write_comments_sheet(ws: XlsxSheet, records: list[IncidentRecord], analyzer: ActionAnalyzer):
     headers = ["Incident Number", "Comment Date", "Submitter", "Type", "View Access", "Comment",
                f"{analyzer.block_label} Mentions", f"{analyzer.block_label} Excluded",
                "Other Actions Found", "Matched Phrases"]
     widths = [17, 17, 16, 20, 12, 80, 11, 11, 30, 60]
     _header(ws, 1, headers)
-    ws.row_dimensions[1].height = 32
+    ws.row_heights[1] = 32
     for i, w in enumerate(widths, 1):
-        ws.column_dimensions[get_column_letter(i)].width = w
+        ws.col_widths[i] = w
     r = 1
     for rec in records:
         for c in rec.comments:
@@ -808,14 +1095,12 @@ def _write_comments_sheet(ws, records: list[IncidentRecord], analyzer: ActionAna
             row = [rec.number, c.when, c.submitter, c.log_type, c.view_access, c.text,
                    counted.get(analyzer.block_label, 0), excl_block, others, phrases]
             for i, v in enumerate(row, 1):
-                cell = _put(ws.cell(row=r, column=i), v if v is not None else "")
-                cell.alignment = WRAP_TOP if i in (6, 9, 10) else TOP
-                cell.border = BORDER
-    ws.freeze_panes = "B2"
-    ws.auto_filter.ref = f"A1:{get_column_letter(len(headers))}{max(r, 2)}"
+                ws.set(r, i, _safe(v if v is not None else ""), ST_CELL_WRAP if i in (6, 9, 10) else ST_CELL)
+    ws.freeze = "B2"
+    ws.autofilter = f"A1:{col_letter(len(headers))}{max(r, 2)}"
 
 
-def _write_fidelity_sheet(ws, letters: dict, last_row: int, records: list[IncidentRecord],
+def _write_fidelity_sheet(ws: XlsxSheet, letters: dict, last_row: int, records: list[IncidentRecord],
                           analyzer: ActionAnalyzer, meta: dict):
     ref = lambda key: f"'{SHEET_INCIDENTS}'!${letters[key]}$2:${letters[key]}${last_row}"  # noqa: E731
     ID, MONTH, PRIMARY = ref("id"), ref("month"), ref("primary")
@@ -840,22 +1125,19 @@ def _write_fidelity_sheet(ws, letters: dict, last_row: int, records: list[Incide
     ACT_B = f"$B${R_ACT_FIRST}:$B${R_ACT_LAST}"
     ACT_D = f"$D${R_ACT_FIRST}:$D${R_ACT_LAST}"
 
-    for col, w in zip("ABCDEF", (46, 16, 16, 18, 18, 18)):
-        ws.column_dimensions[col].width = w
+    for col, w in enumerate((46, 16, 16, 18, 18, 18), 1):
+        ws.col_widths[col] = w
 
-    ws["A1"] = "WAF Incident Fidelity Rate"
-    ws["A1"].font = Font(bold=True, size=16, color="1F3864")
-    ws["A2"] = f"Source: {meta['source']}"
-    ws["A3"] = (f"Period: {meta['period']}   |   Keywords: {', '.join(meta['keywords'])}   |   "
-                f"Generated: {meta['generated']}   |   Times: {meta['timezone']}")
-    for a in ("A2", "A3"):
-        ws[a].font = Font(italic=True, color="595959")
+    subtle = Style(italic=True, color="595959")
+    ws.set(1, 1, "WAF Incident Fidelity Rate", Style(bold=True, size=16, color="1F3864"))
+    ws.set(2, 1, f"Source: {meta['source']}", subtle)
+    ws.set(3, 1, f"Period: {meta['period']}   |   Keywords: {', '.join(meta['keywords'])}   |   "
+                 f"Generated: {meta['generated']}   |   Times: {meta['timezone']}", subtle)
 
     def section(row, title, span=6):
-        for col in range(1, span + 1):
-            ws.cell(row=row, column=col).fill = FILL_SECTION
-        c = ws.cell(row=row, column=1, value=title)
-        c.font = Font(bold=True, size=12, color="1F3864")
+        for col in range(2, span + 1):
+            ws.set(row, col, None, ST_SECTION_FILL)
+        ws.set(row, 1, title, ST_SECTION)
 
     # --- key metrics --------------------------------------------------------------------
     section(5, "KEY METRICS")
@@ -878,74 +1160,57 @@ def _write_fidelity_sheet(ws, letters: dict, last_row: int, records: list[Incide
         (R_BLOCKRATE, f"'{analyzer.block_label}' rate", f"=IFERROR(B{R_BLOCKED}/B{R_TOTAL},0)", "0.0%",
          "Incidents with a block action / total WAF incidents"),
     ]
+    note_style = Style(italic=True, color="7F7F7F", halign="left", indent=1)
     for row, label, formula, fmt, note in metrics:
-        ws.cell(row=row, column=1, value=label).border = BORDER
-        c = ws.cell(row=row, column=2, value=formula)
-        c.number_format = fmt
-        c.border = BORDER
-        c.alignment = Alignment(horizontal="right")
-        n = ws.cell(row=row, column=3, value=note)
-        n.font = Font(italic=True, color="7F7F7F")
-        n.alignment = Alignment(indent=1)
-    for row in (R_FID, R_FID_EX):
-        for col in (1, 2):
-            ws.cell(row=row, column=col).fill = FILL_KPI
-            ws.cell(row=row, column=col).font = Font(bold=True, size=12 if row == R_FID else 11)
+        label_style, value_style = ST_BORDER, Style(border=True, halign="right", num_fmt=fmt)
+        if row in (R_FID, R_FID_EX):
+            kpi = dict(bold=True, size=12 if row == R_FID else 11, fill="E2EFDA")
+            label_style, value_style = replace(label_style, **kpi), replace(value_style, **kpi)
+        ws.set(row, 1, label, label_style)
+        ws.set(row, 2, Formula(formula), value_style)
+        if note:
+            ws.set(row, 3, note, note_style)
 
     # --- breakdown by action -------------------------------------------------------------
     section(R_ACT_TITLE, "FIDELITY BY ACTION (primary action per incident)")
     _header(ws, R_ACT_HDR, ["Action", "Incidents", "% of Total", "Counts toward fidelity? (Yes/No)",
                             "Mentions in Comments", "Incidents Mentioning It"])
-    ws.row_dimensions[R_ACT_HDR].height = 32
+    ws.row_heights[R_ACT_HDR] = 32
+    st_num = Style(border=True, halign="right", num_fmt="#,##0")
+    st_pct = Style(border=True, num_fmt="0.0%")
+    st_input = Style(border=True, fill="FFF2CC", halign="center")
     for i, action in enumerate(actions):
         r = R_ACT_FIRST + i
         has_col = f"cnt:{action}" in letters
-        row = [action,
-               f"=COUNTIF({PRIMARY},A{r})",
-               f"=IFERROR(B{r}/$B${R_TOTAL},0)",
-               "Yes" if action in TRUE_POSITIVE_ACTIONS else "No",
-               f"=SUM({ref('cnt:' + action)})" if has_col else "-",
-               f"=COUNTIF({ref('cnt:' + action)},\">0\")" if has_col else "-"]
-        for col, v in enumerate(row, 1):
-            c = ws.cell(row=r, column=col, value=v)
-            c.border = BORDER
-            if col == 3:
-                c.number_format = "0.0%"
-            if col in (2, 5, 6):
-                c.number_format = "#,##0"
-                c.alignment = Alignment(horizontal="right")
-            if col == 4:
-                c.fill = FILL_INPUT
-                c.alignment = Alignment(horizontal="center")
-    dv = DataValidation(type="list", formula1='"Yes,No"', allow_blank=False)
-    ws.add_data_validation(dv)
-    dv.add(f"D{R_ACT_FIRST}:D{R_ACT_LAST}")
-    for col, v in enumerate(["Total", f"=SUM(B{R_ACT_FIRST}:B{R_ACT_LAST})",
-                             f"=SUM(C{R_ACT_FIRST}:C{R_ACT_LAST})", "", "", ""], 1):
-        c = ws.cell(row=R_ACT_SUM, column=col, value=v)
-        c.font = Font(bold=True)
-        c.border = BORDER
-        c.number_format = "0.0%" if col == 3 else "#,##0"
+        ws.set(r, 1, action, ST_BORDER)
+        ws.set(r, 2, Formula(f"=COUNTIF({PRIMARY},A{r})"), st_num)
+        ws.set(r, 3, Formula(f"=IFERROR(B{r}/$B${R_TOTAL},0)"), st_pct)
+        ws.set(r, 4, "Yes" if action in TRUE_POSITIVE_ACTIONS else "No", st_input)
+        ws.set(r, 5, Formula(f"=SUM({ref('cnt:' + action)})") if has_col else "-", st_num)
+        ws.set(r, 6, Formula(f"=COUNTIF({ref('cnt:' + action)},\">0\")") if has_col else "-", st_num)
+    ws.validations.append((f"D{R_ACT_FIRST}:D{R_ACT_LAST}", "Yes,No"))
+    st_total = Style(bold=True, border=True, num_fmt="#,##0")
+    ws.set(R_ACT_SUM, 1, "Total", st_total)
+    ws.set(R_ACT_SUM, 2, Formula(f"=SUM(B{R_ACT_FIRST}:B{R_ACT_LAST})"), st_total)
+    ws.set(R_ACT_SUM, 3, Formula(f"=SUM(C{R_ACT_FIRST}:C{R_ACT_LAST})"), replace(st_total, num_fmt="0.0%"))
+    for col in (4, 5, 6):
+        ws.set(R_ACT_SUM, col, None, st_total)
 
     # --- monthly trend ----------------------------------------------------------------------
     section(R_MON_TITLE, "MONTHLY TREND")
     _header(ws, R_MON_HDR, ["Month", "WAF Incidents", f"'{analyzer.block_label}' Incidents",
                             "True-Positive Incidents", "Fidelity Rate", f"'{analyzer.block_label}' Mentions"])
-    ws.row_dimensions[R_MON_HDR].height = 32
+    ws.row_heights[R_MON_HDR] = 32
     for i, month in enumerate(months):
         r = R_MON_FIRST + i
-        row = [month,
-               f"=COUNTIF({MONTH},A{r})",
-               f"=COUNTIFS({MONTH},A{r},{BLOCK},\">0\")",
-               f"=SUMPRODUCT(COUNTIFS({MONTH},A{r},{PRIMARY},{ACT_A})*({ACT_D}=\"Yes\"))",
-               f"=IFERROR(D{r}/B{r},0)",
-               f"=SUMIFS({BLOCK},{MONTH},A{r})"]
-        for col, v in enumerate(row, 1):
-            c = ws.cell(row=r, column=col, value=v)
-            c.border = BORDER
-            c.number_format = "0.0%" if col == 5 else "#,##0"
+        ws.set(r, 1, month, ST_BORDER)
+        ws.set(r, 2, Formula(f"=COUNTIF({MONTH},A{r})"), st_num)
+        ws.set(r, 3, Formula(f"=COUNTIFS({MONTH},A{r},{BLOCK},\">0\")"), st_num)
+        ws.set(r, 4, Formula(f"=SUMPRODUCT(COUNTIFS({MONTH},A{r},{PRIMARY},{ACT_A})*({ACT_D}=\"Yes\"))"), st_num)
+        ws.set(r, 5, Formula(f"=IFERROR(D{r}/B{r},0)"), st_pct)
+        ws.set(r, 6, Formula(f"=SUMIFS({BLOCK},{MONTH},A{r})"), st_num)
     if not months:
-        ws.cell(row=R_MON_FIRST, column=1, value="(no incidents in period)").font = Font(italic=True)
+        ws.set(R_MON_FIRST, 1, "(no incidents in period)", Style(italic=True))
 
     # --- notes ------------------------------------------------------------------------------
     notes = [
@@ -962,23 +1227,18 @@ def _write_fidelity_sheet(ws, letters: dict, last_row: int, records: list[Incide
         f"- Check the phrases that were matched in the '{SHEET_COMMENTS}' sheet.",
     ]
     for i, line in enumerate(notes):
-        c = ws.cell(row=R_NOTES + i, column=1, value=line)
-        c.font = Font(bold=True, color="1F3864") if i == 0 else Font(color="595959")
+        ws.set(R_NOTES + i, 1, line, Style(bold=True, color="1F3864") if i == 0 else Style(color="595959"))
 
 
 def write_workbook(records: list[IncidentRecord], analyzer: ActionAnalyzer, path: str, meta: dict) -> None:
-    wb = Workbook()
-    ws_inc = wb.active
-    ws_inc.title = SHEET_INCIDENTS
-    ws_fid = wb.create_sheet(SHEET_FIDELITY)
-    ws_com = wb.create_sheet(SHEET_COMMENTS)
-
+    wb = XlsxWorkbook()
+    ws_inc = wb.add_sheet(SHEET_INCIDENTS)
+    ws_fid = wb.add_sheet(SHEET_FIDELITY)
+    ws_com = wb.add_sheet(SHEET_COMMENTS)
     letters, last_row = _write_incidents_sheet(ws_inc, records, analyzer)
     _write_fidelity_sheet(ws_fid, letters, last_row, records, analyzer, meta)
     _write_comments_sheet(ws_com, records, analyzer)
-
-    wb.calculation.fullCalcOnLoad = True    # Excel computes the formulas when the file opens
-    wb.save(path)
+    wb.save(path)       # formulas are calculated by Excel when the file is opened
 
 
 # =============================================================================
@@ -1076,6 +1336,9 @@ def build_demo_raw(n: int = 48, seed: int = 7) -> dict:
 # Command line
 # =============================================================================
 
+_TZ_OFFSET_RE = re.compile(r"^(?:UTC|GMT)?\s*([+-])(\d{1,2})(?::?(\d{2}))?$", re.IGNORECASE)
+
+
 def _parse_date(s: str) -> date:
     try:
         return datetime.strptime(s, "%Y-%m-%d").date()
@@ -1083,16 +1346,22 @@ def _parse_date(s: str) -> date:
         raise argparse.ArgumentTypeError(f"invalid date '{s}', use YYYY-MM-DD")
 
 
-def _get_tz(name: str):
-    if name.upper() == "UTC" or ZoneInfo is None:
-        if ZoneInfo is None and name.upper() != "UTC":
-            log.warning("zoneinfo not available - using UTC instead of %s", name)
+def get_tz(name: str):
+    """'UTC', an offset such as '+05:30' / 'UTC+5:30', or an IANA name such as 'Asia/Kolkata'."""
+    name = (name or "UTC").strip()
+    if name.upper() in ("UTC", "GMT", "Z"):
         return timezone.utc
-    try:
-        return ZoneInfo(name)
-    except Exception:  # ZoneInfoNotFoundError, or missing tzdata on Windows
-        log.warning("Unknown time zone '%s' (on Windows: pip install tzdata) - using UTC", name)
-        return timezone.utc
+    m = _TZ_OFFSET_RE.match(name)
+    if m:
+        sign = 1 if m.group(1) == "+" else -1
+        return timezone(sign * timedelta(hours=int(m.group(2)), minutes=int(m.group(3) or 0)), name)
+    if ZoneInfo is not None:
+        try:
+            return ZoneInfo(name)
+        except Exception:  # unknown name, or no time-zone database (common on Windows)
+            pass
+    log.warning("Time zone '%s' not available - using UTC. Use an offset instead, e.g. --timezone +05:30", name)
+    return timezone.utc
 
 
 def parse_args(argv=None):
@@ -1105,8 +1374,9 @@ def parse_args(argv=None):
     p.add_argument("--to", dest="date_to", type=_parse_date, help="last submit date (inclusive), YYYY-MM-DD")
     p.add_argument("--keywords", help=f"comma-separated keywords (default: {','.join(WAF_KEYWORDS)})")
     p.add_argument("--output", "-o", help="output .xlsx (default: WAF_Fidelity_Report_<timestamp>.xlsx)")
-    p.add_argument("--timezone", default=TIMEZONE, help=f"time zone for dates (default: {TIMEZONE})")
-    p.add_argument("--ca-bundle", help="path to a CA bundle for the Remedy TLS certificate")
+    p.add_argument("--timezone", default=TIMEZONE,
+                   help=f"time zone for dates: UTC, +05:30 or Asia/Kolkata (default: {TIMEZONE})")
+    p.add_argument("--ca-bundle", help="path to a CA bundle (.pem) for the Remedy TLS certificate")
     p.add_argument("--insecure", action="store_true", help="do NOT verify the TLS certificate (not recommended)")
     p.add_argument("--save-raw", metavar="FILE", help="also save the raw Remedy data as JSON")
     p.add_argument("--from-raw", metavar="FILE", help="build the report from a JSON saved with --save-raw")
@@ -1119,7 +1389,7 @@ def main(argv=None) -> int:
     args = parse_args(argv)
     logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO,
                         format="%(asctime)s %(levelname)s %(message)s", datefmt="%H:%M:%S")
-    tz = _get_tz(args.timezone)
+    tz = get_tz(args.timezone)
     keywords = [k.strip() for k in (args.keywords.split(",") if args.keywords else WAF_KEYWORDS) if k.strip()]
     if args.date_from and args.date_to and args.date_from > args.date_to:
         log.error("--from is after --to")
@@ -1141,7 +1411,6 @@ def main(argv=None) -> int:
         if args.insecure:
             verify = False
             log.warning("TLS certificate verification is DISABLED")
-            requests.packages.urllib3.disable_warnings()  # type: ignore[attr-defined]
         qualification = build_qualification(keywords, args.date_from, args.date_to, tz)
         try:
             with RemedyClient(args.url, user, password, verify=verify) as client:

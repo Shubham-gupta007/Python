@@ -13,9 +13,8 @@ actions), then writes an Excel workbook:
 
 ## Setup
 
-```bash
-pip install -r requirements.txt
-```
+**Nothing to install.** The script uses only the Python standard library and works with Python 3.8 or newer
+on Windows, macOS and Linux. It uses `urllib` for the REST calls and writes the `.xlsx` file itself with `zipfile`.
 
 You need a Remedy account with read access to `HPD:Help Desk` and `HPD:WorkLog`,
 and the AR REST API enabled. The REST API is usually served on the Jetty port, e.g. `https://remedy-host:8443`.
@@ -36,7 +35,9 @@ python waf_fidelity_report.py --from-raw waf_raw.json
 ```
 
 Other options: `--keywords "WAF,Web Application Firewall,Imperva"`,
-`--timezone Asia/Kolkata`, `--ca-bundle corp-ca.pem`, `--insecure`, `-v`.
+`--timezone +05:30` (or a zone name such as `Asia/Kolkata` where the OS has time-zone data),
+`--ca-bundle corp-ca.pem`, `--insecure`, `-v`. The script uses the `HTTPS_PROXY` / `NO_PROXY`
+environment variables if your network needs a proxy.
 See `--help` for the full list.
 
 ## How the numbers are produced
@@ -86,6 +87,7 @@ Everything is in the **CONFIGURATION** section at the top of the script:
 | Query is slow or times out | Use a date range, or remove `Detailed Decription` (a long-text field) from `WAF_SEARCH_FIELDS` |
 | Fewer results than expected | Lower `PAGE_SIZE` to your server's *Max Entries Returned by GetList* |
 | SSL certificate error | `--ca-bundle your-corp-ca.pem` (or `--insecure` as a last resort) |
+| Time zone warning on Windows | Use an offset instead of a zone name, e.g. `--timezone +05:30` |
 
 ## Tests
 

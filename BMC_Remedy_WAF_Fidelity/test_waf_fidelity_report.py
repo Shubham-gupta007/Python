@@ -1,15 +1,43 @@
-"""Tests for waf_fidelity_report.py  -  run with:  python -m unittest -v"""
+"""Tests for waf_fidelity_report.py (standard library only)  -  run with:  python -m unittest -v"""
 
+import json
 import os
+import re
 import tempfile
+import threading
 import time
 import unittest
+import urllib.request
+import xml.etree.ElementTree as ET
+import zipfile
 from collections import Counter
-from datetime import date, timezone
-
-from openpyxl import load_workbook
+from datetime import date, datetime, timedelta, timezone
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from urllib.parse import parse_qs, unquote, urlparse
 
 import waf_fidelity_report as w
+
+NS = {"m": "http://schemas.openxmlformats.org/spreadsheetml/2006/main"}
+
+
+def read_xlsx(path):
+    """Return ({sheet name: {cell ref: (kind, value)}}, sheet names); kind is 'f', 's' or 'n'."""
+    with zipfile.ZipFile(path) as z:
+        names = [s.get("name") for s in ET.fromstring(z.read("xl/workbook.xml")).find("m:sheets", NS)]
+        ET.fromstring(z.read("xl/styles.xml"))                       # must be well-formed
+        sheets = {}
+        for i, name in enumerate(names, 1):
+            cells = {}
+            for c in ET.fromstring(z.read(f"xl/worksheets/sheet{i}.xml")).iter(f"{{{NS['m']}}}c"):
+                f, t, v = c.find("m:f", NS), c.find("m:is/m:t", NS), c.find("m:v", NS)
+                if f is not None:
+                    cells[c.get("r")] = ("f", f.text)
+                elif t is not None:
+                    cells[c.get("r")] = ("s", t.text)
+                elif v is not None:
+                    cells[c.get("r")] = ("n", v.text)
+            sheets[name] = cells
+    return sheets, names
 
 
 class BlockIocMentionTests(unittest.TestCase):
@@ -114,26 +142,116 @@ class HelperTests(unittest.TestCase):
         self.assertEqual(str(w.to_local_dt("2026-03-01T10:00:00.000+0000", timezone.utc)), "2026-03-01 10:00:00")
         self.assertIsNone(w.to_local_dt("not a date", timezone.utc))
 
+    def test_timezones(self):
+        self.assertEqual(w.get_tz("+05:30").utcoffset(None), timedelta(hours=5, minutes=30))
+        self.assertEqual(w.get_tz("UTC-4").utcoffset(None), timedelta(hours=-4))
+        self.assertEqual(w.get_tz("UTC"), timezone.utc)
+
+    def test_excel_helpers(self):
+        self.assertEqual([w.col_letter(n) for n in (1, 26, 27, 52, 703)], ["A", "Z", "AA", "AZ", "AAA"])
+        self.assertEqual(w.excel_serial(datetime(2024, 1, 1)), 45292)
+        self.assertEqual(w.excel_serial(datetime(2024, 1, 1, 12)), 45292.5)
+        self.assertEqual(w._xml('a<b & "c"\x01'), "a&lt;b &amp; &quot;c&quot;")
+
 
 class WorkbookTests(unittest.TestCase):
     def test_demo_workbook(self):
         raw = w.build_demo_raw()
-        raw["worklogs"][0]["Detailed Description"] = "=HYPERLINK(\"http://x\") should stay text"
+        raw["worklogs"][0].update({"Description": "", "Detailed Description": "=HYPERLINK(\"http://x\") must stay text"})
         analyzer = w.ActionAnalyzer()
         records = w.build_records(raw, analyzer, timezone.utc, w.WAF_KEYWORDS)
         meta = {"source": "test", "period": "all", "keywords": w.WAF_KEYWORDS, "generated": "now", "timezone": "UTC"}
         with tempfile.TemporaryDirectory() as tmp:
             path = os.path.join(tmp, "out.xlsx")
             w.write_workbook(records, analyzer, path, meta)
-            wb = load_workbook(path)
-            self.assertEqual(wb.sheetnames, [w.SHEET_INCIDENTS, w.SHEET_FIDELITY, w.SHEET_COMMENTS])
-            self.assertEqual(wb[w.SHEET_INCIDENTS].max_row, len(records) + 1)
-            fid = wb[w.SHEET_FIDELITY]
-            self.assertTrue(str(fid["B6"].value).startswith("=COUNTA("))
-            self.assertTrue(str(fid["B11"].value).startswith("=IFERROR(SUMIF("))
-            for row in wb[w.SHEET_COMMENTS].iter_rows(min_row=2):
-                for cell in row:
-                    self.assertNotEqual(cell.data_type, "f")
+            sheets, names = read_xlsx(path)
+
+        self.assertEqual(names, [w.SHEET_INCIDENTS, w.SHEET_FIDELITY, w.SHEET_COMMENTS])
+        incidents = sheets[w.SHEET_INCIDENTS]
+        self.assertEqual(sum(1 for ref in incidents if re.fullmatch(r"A\d+", ref)), len(records) + 1)
+        fid = sheets[w.SHEET_FIDELITY]
+        self.assertEqual(fid["B6"][0], "f")
+        self.assertTrue(fid["B6"][1].startswith("COUNTA('WAF Incidents'!"))
+        self.assertTrue(fid["B11"][1].startswith("IFERROR(SUMIF("))
+        comments = sheets[w.SHEET_COMMENTS]
+        self.assertNotIn("f", {kind for kind, _ in comments.values()})          # no formula injection
+        self.assertIn(("s", "=HYPERLINK(\"http://x\") must stay text"), comments.values())
+
+
+class _MockRemedy(BaseHTTPRequestHandler):
+    """Tiny stand-in for the AR System REST API."""
+    incidents, worklogs, gets = [], [], []
+    expire_on_get = 2
+
+    def log_message(self, *args):
+        pass
+
+    def _reply(self, code, body, ctype="application/json"):
+        data = (body if isinstance(body, str) else json.dumps(body)).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_POST(self):
+        body = parse_qs(self.rfile.read(int(self.headers.get("Content-Length") or 0)).decode())
+        if self.path == "/api/jwt/login":
+            if body.get("password") != ["secret"]:
+                return self._reply(401, [{"messageNumber": 623, "messageText": "Authentication failed"}])
+            return self._reply(200, "token-%d" % len(_MockRemedy.gets), "text/plain")
+        self._reply(204, "")
+
+    def do_GET(self):
+        _MockRemedy.gets.append(self.path)
+        if len(_MockRemedy.gets) == _MockRemedy.expire_on_get:           # simulate an expired session
+            return self._reply(401, [{"messageNumber": 623, "messageText": "Authentication failed"}])
+        url = urlparse(self.path)
+        qs = parse_qs(url.query)
+        form = unquote(url.path.split("/entry/")[1])
+        limit, offset = int(qs["limit"][0]), int(qs["offset"][0])
+        if form == w.INCIDENT_FORM:
+            rows = _MockRemedy.incidents
+        else:
+            wanted = set(re.findall(r'"(INC\d+)"', qs["q"][0]))
+            rows = [r for r in _MockRemedy.worklogs if r["Incident Number"] in wanted]
+        links = {"next": [{"href": "more"}]} if offset + limit < len(rows) else {}
+        self._reply(200, {"entries": [{"values": r} for r in rows[offset:offset + limit]], "_links": links})
+
+
+class RemedyClientTests(unittest.TestCase):
+    def setUp(self):
+        raw = w.build_demo_raw(n=12)
+        _MockRemedy.incidents, _MockRemedy.worklogs, _MockRemedy.gets = raw["incidents"], raw["worklogs"], []
+        self.server = HTTPServer(("127.0.0.1", 0), _MockRemedy)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.url = "http://127.0.0.1:%d" % self.server.server_address[1]
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+    def client(self, password="secret"):
+        c = w.RemedyClient(self.url, "tester", password)
+        c._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))   # ignore any proxy env vars
+        return c
+
+    def test_fetch_with_paging_and_relogin(self):
+        old = w.PAGE_SIZE, w.WORKLOG_BATCH_SIZE
+        w.PAGE_SIZE, w.WORKLOG_BATCH_SIZE = 5, 4
+        try:
+            with self.client() as c:
+                raw = w.fetch_from_remedy(c, "'Description' LIKE \"%WAF%\"")
+        finally:
+            w.PAGE_SIZE, w.WORKLOG_BATCH_SIZE = old
+        self.assertEqual(len(raw["incidents"]), 12)
+        self.assertEqual(len(raw["worklogs"]), len(_MockRemedy.worklogs))
+        self.assertTrue(any("offset=10" in p for p in _MockRemedy.gets))          # paged through results
+
+    def test_bad_password(self):
+        with self.assertRaises(w.RemedyError) as ctx:
+            self.client(password="wrong").login()
+        self.assertIn("Authentication failed", str(ctx.exception))
 
 
 if __name__ == "__main__":
