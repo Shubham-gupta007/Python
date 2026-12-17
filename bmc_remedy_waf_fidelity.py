@@ -63,6 +63,7 @@ Environment:
     export REMEDY_PASSWORD="********"      # prompted for if not set
     export REMEDY_VERIFY_TLS="true"        # "false" for self-signed certs
     export REMEDY_CA_BUNDLE="/path/ca.pem" # optional internal CA
+    export REMEDY_TIMEOUT="180"            # seconds per request
     export REMEDY_PROXY="http://proxy:8080" # optional, see PROXY_URL in
                                             # bmc_remedy_ticket_status.py
     export REMEDY_PROXY_USER="DOMAIN\\user"  # if the proxy needs a login;
@@ -136,8 +137,10 @@ WORKLOG_FIELDS = [
 # Used when --from is not given.
 DEFAULT_LOOKBACK_DAYS = 30
 
-# Incident numbers per work log query (OR'ed qualification).
-WORKLOG_BATCH_SIZE = 25
+# Incident numbers per work log query (OR'ed qualification). Long OR
+# lists can make Remedy scan the whole work log table, so keep this
+# small; a batch that times out is split in half and retried.
+WORKLOG_BATCH_SIZE = 5
 
 TRUE_POSITIVE = "True Positive"
 FALSE_POSITIVE = "False Positive"
@@ -200,27 +203,55 @@ def fetch_incidents(client, use_cases, start_day, end_day):
 
 
 def fetch_worklogs(client, incident_numbers):
-    """Returns {incident_number: [worklog values, ...]} oldest first."""
+    """
+    Returns ({incident_number: [worklog values, ...]} oldest first,
+             set of incident numbers whose work logs could not be read).
+
+    A batch that times out is split in half and retried, down to one
+    incident per query; an incident that still times out on its own
+    is skipped (and reported) instead of failing the whole report.
+    """
 
     worklogs = {number: [] for number in incident_numbers}
+    failed = set()
+    done = [0]
 
-    for start in range(0, len(incident_numbers), WORKLOG_BATCH_SIZE):
-        batch = incident_numbers[start:start + WORKLOG_BATCH_SIZE]
+    def fetch(batch):
         qualification = " OR ".join(
             "'Incident Number'={}".format(quote(n)) for n in batch
         )
+        try:
+            entries = client.query_entries(
+                WORKLOG_FORM, qualification, WORKLOG_FIELDS
+            )
+        except remedy.RemedyTimeoutError:
+            if len(batch) > 1:
+                middle = len(batch) // 2
+                fetch(batch[:middle])
+                fetch(batch[middle:])
+                return
+            print("\n  WARNING: work logs of {} timed out, skipped".format(
+                batch[0]), file=sys.stderr)
+            failed.add(batch[0])
+        else:
+            for values in entries:
+                number = values.get("Incident Number")
+                if number in worklogs:
+                    worklogs[number].append(values)
 
-        for values in client.query_entries(
-            WORKLOG_FORM, qualification, WORKLOG_FIELDS
-        ):
-            number = values.get("Incident Number")
-            if number in worklogs:
-                worklogs[number].append(values)
+        done[0] += len(batch)
+        print("\r  Reading comments: {}/{}".format(
+            done[0], len(incident_numbers)), end="", flush=True)
+
+    for start in range(0, len(incident_numbers), WORKLOG_BATCH_SIZE):
+        fetch(incident_numbers[start:start + WORKLOG_BATCH_SIZE])
+    if incident_numbers:
+        print()
 
     for entries in worklogs.values():
         entries.sort(key=lambda v: v.get("Submit Date") or "")
 
-    return worklogs
+    return worklogs, failed
 
 
 # ============================================================
@@ -262,7 +293,7 @@ def classify(comments):
     return FALSE_POSITIVE, ""
 
 
-def build_rows(incidents, worklogs, use_cases):
+def build_rows(incidents, worklogs, use_cases, unread=()):
     rows = []
 
     for values in incidents:
@@ -283,6 +314,11 @@ def build_rows(incidents, worklogs, use_cases):
             comments.append(("Resolution", values["Resolution"]))
 
         verdict, evidence = classify(comments)
+        if number in unread:
+            evidence = (evidence + "\n" if evidence else "") + (
+                "[Work logs could not be read - Remedy timed out. Verdict "
+                "is based on the Resolution field only.]"
+            )
 
         rows.append({
             "Incident Number": number,
@@ -738,19 +774,25 @@ def main():
             incidents = fetch_incidents(client, use_cases, start_day, end_day)
             print("Found {} incident(s). Reading comments ...".format(
                 len(incidents)))
-            worklogs = fetch_worklogs(
+            worklogs, unread = fetch_worklogs(
                 client, [v.get("Incident Number") for v in incidents]
             )
     except remedy.RemedyError as exc:
         print("ERROR: {}".format(exc), file=sys.stderr)
         return 1
 
-    rows = build_rows(incidents, worklogs, use_cases)
+    rows = build_rows(incidents, worklogs, use_cases, unread)
     save_report(rows, use_cases, start_day, end_day, output)
 
     print()
     print_summary(rows, use_cases)
     print("\nReport saved to {}".format(output))
+    if unread:
+        print("WARNING: work logs of {} incident(s) could not be read "
+              "(timed out): {}. Their verdict uses the Resolution field "
+              "only - see the Evidence column. Try a larger "
+              "REMEDY_TIMEOUT.".format(len(unread), ", ".join(sorted(unread))),
+              file=sys.stderr)
     return 0
 
 

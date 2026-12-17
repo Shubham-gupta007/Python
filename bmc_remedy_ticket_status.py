@@ -79,6 +79,7 @@ Environment:
     export REMEDY_PASSWORD="********"      # prompted for if not set
     export REMEDY_VERIFY_TLS="true"        # "false" for self-signed certs
     export REMEDY_CA_BUNDLE="/path/ca.pem" # optional internal CA
+    export REMEDY_TIMEOUT="180"            # seconds per request
     export REMEDY_PROXY="http://proxy:8080" # optional, see PROXY_URL
     export REMEDY_PROXY_USER="DOMAIN\\user"  # if the proxy needs a login;
                                            # its password is prompted for
@@ -100,6 +101,7 @@ import getpass
 import json
 import os
 import re
+import socket
 import ssl
 import sys
 import time
@@ -178,7 +180,9 @@ BATCH_SIZE = 25
 # AR System default JWT lifetime is 60 minutes; renew a bit earlier.
 TOKEN_MAX_AGE_SECONDS = 55 * 60
 
-REQUEST_TIMEOUT = 60
+# Seconds to wait for Remedy to answer one request. Big work log or
+# incident queries can be slow on the Remedy database side.
+REQUEST_TIMEOUT = int(os.environ.get("REMEDY_TIMEOUT", "180"))
 
 INCIDENT_ID_PATTERN = re.compile(r"^INC\d+$")
 
@@ -192,6 +196,10 @@ class RemedyError(Exception):
 
 
 class RemedyAuthError(RemedyError):
+    pass
+
+
+class RemedyTimeoutError(RemedyError):
     pass
 
 
@@ -330,6 +338,12 @@ class RemedyClient:
             body = exc.read().decode("utf-8", "replace")
             return exc.code, body or exc.reason
         except (urllib.error.URLError, OSError) as exc:
+            if (isinstance(exc, socket.timeout)
+                    or isinstance(getattr(exc, "reason", None), socket.timeout)):
+                raise RemedyTimeoutError(
+                    "Remedy at {} did not answer within {} seconds "
+                    "(REMEDY_TIMEOUT)".format(self.base_url, REQUEST_TIMEOUT)
+                )
             reason = str(getattr(exc, "reason", exc))
             if "407" in reason:
                 reason += (
