@@ -63,6 +63,8 @@ Environment:
     export REMEDY_PASSWORD="********"      # prompted for if not set
     export REMEDY_VERIFY_TLS="true"        # "false" for self-signed certs
     export REMEDY_CA_BUNDLE="/path/ca.pem" # optional internal CA
+    export REMEDY_PROXY="http://proxy:8080" # optional, see PROXY_URL in
+                                            # bmc_remedy_ticket_status.py
 
 
 Run:
@@ -729,7 +731,7 @@ def main():
     try:
         with remedy.RemedyClient(
             remedy.REMEDY_URL, remedy.REMEDY_USERNAME, password,
-            remedy.VERIFY_TLS, remedy.CA_BUNDLE,
+            remedy.VERIFY_TLS, remedy.CA_BUNDLE, remedy.PROXY_URL,
         ) as client:
             incidents = fetch_incidents(client, use_cases, start_day, end_day)
             print("Found {} incident(s). Reading comments ...".format(

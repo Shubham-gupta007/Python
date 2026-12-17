@@ -79,6 +79,7 @@ Environment:
     export REMEDY_PASSWORD="********"      # prompted for if not set
     export REMEDY_VERIFY_TLS="true"        # "false" for self-signed certs
     export REMEDY_CA_BUNDLE="/path/ca.pem" # optional internal CA
+    export REMEDY_PROXY="http://proxy:8080" # optional, see PROXY_URL
 
 
 Run:
@@ -122,6 +123,13 @@ VERIFY_TLS = os.environ.get(
 # Optional PEM file with your internal CA, for a Remedy certificate
 # signed by a private CA (common in air-gapped networks).
 CA_BUNDLE = os.environ.get("REMEDY_CA_BUNDLE", "")
+
+# Proxy used to reach Remedy. Set it here, or with REMEDY_PROXY:
+#     PROXY_URL = "http://proxy.example.com:8080"
+#     PROXY_URL = "http://user:password@proxy.example.com:8080"
+# "" = use the system proxy (HTTP_PROXY / HTTPS_PROXY / NO_PROXY).
+# "none" = connect to Remedy directly, ignoring any system proxy.
+PROXY_URL = os.environ.get("REMEDY_PROXY", "")
 
 LOGIN_PATH = "/api/jwt/login"
 LOGOUT_PATH = "/api/jwt/logout"
@@ -228,7 +236,7 @@ class RemedyClient:
     """
 
     def __init__(self, base_url, username, password, verify_tls=True,
-                 ca_bundle=""):
+                 ca_bundle="", proxy_url=""):
         self.base_url = base_url.rstrip("/")
         self.username = username
         self.password = password
@@ -242,9 +250,17 @@ class RemedyClient:
             context.check_hostname = False
             context.verify_mode = ssl.CERT_NONE
 
-        self.opener = urllib.request.build_opener(
-            urllib.request.HTTPSHandler(context=context)
-        )
+        handlers = [urllib.request.HTTPSHandler(context=context)]
+
+        if proxy_url.strip().lower() == "none":
+            handlers.append(urllib.request.ProxyHandler({}))
+        elif proxy_url.strip():
+            handlers.append(urllib.request.ProxyHandler({
+                "http": proxy_url.strip(),
+                "https": proxy_url.strip(),
+            }))
+
+        self.opener = urllib.request.build_opener(*handlers)
 
     def __enter__(self):
         self.login()
@@ -648,7 +664,8 @@ def main():
 
     try:
         with RemedyClient(
-            REMEDY_URL, REMEDY_USERNAME, password, VERIFY_TLS, CA_BUNDLE
+            REMEDY_URL, REMEDY_USERNAME, password, VERIFY_TLS, CA_BUNDLE,
+            PROXY_URL,
         ) as client:
             results = client.get_incident_statuses(incident_ids)
     except RemedyError as exc:
