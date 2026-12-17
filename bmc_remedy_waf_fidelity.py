@@ -65,6 +65,8 @@ Environment:
     export REMEDY_CA_BUNDLE="/path/ca.pem" # optional internal CA
     export REMEDY_PROXY="http://proxy:8080" # optional, see PROXY_URL in
                                             # bmc_remedy_ticket_status.py
+    export REMEDY_PROXY_USER="DOMAIN\\user"  # if the proxy needs a login;
+                                           # its password is prompted for
 
 
 Run:
@@ -731,7 +733,7 @@ def main():
     try:
         with remedy.RemedyClient(
             remedy.REMEDY_URL, remedy.REMEDY_USERNAME, password,
-            remedy.VERIFY_TLS, remedy.CA_BUNDLE, remedy.PROXY_URL,
+            remedy.VERIFY_TLS, remedy.CA_BUNDLE, remedy.proxy_url_with_login(),
         ) as client:
             incidents = fetch_incidents(client, use_cases, start_day, end_day)
             print("Found {} incident(s). Reading comments ...".format(

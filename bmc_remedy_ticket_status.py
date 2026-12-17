@@ -80,6 +80,8 @@ Environment:
     export REMEDY_VERIFY_TLS="true"        # "false" for self-signed certs
     export REMEDY_CA_BUNDLE="/path/ca.pem" # optional internal CA
     export REMEDY_PROXY="http://proxy:8080" # optional, see PROXY_URL
+    export REMEDY_PROXY_USER="DOMAIN\\user"  # if the proxy needs a login;
+                                           # its password is prompted for
 
 
 Run:
@@ -130,6 +132,14 @@ CA_BUNDLE = os.environ.get("REMEDY_CA_BUNDLE", "")
 # "" = use the system proxy (HTTP_PROXY / HTTPS_PROXY / NO_PROXY).
 # "none" = connect to Remedy directly, ignoring any system proxy.
 PROXY_URL = os.environ.get("REMEDY_PROXY", "")
+
+# Proxy login, if the proxy answers "407 Proxy Authentication
+# Required". Kept separate from PROXY_URL so special characters in the
+# password need no URL-encoding. The password is prompted for when
+# REMEDY_PROXY_PASSWORD is not set. Basic proxy auth only: a proxy that
+# accepts only NTLM / Kerberos will still answer 407.
+PROXY_USER = os.environ.get("REMEDY_PROXY_USER", "")
+PROXY_PASSWORD = os.environ.get("REMEDY_PROXY_PASSWORD", "")
 
 LOGIN_PATH = "/api/jwt/login"
 LOGOUT_PATH = "/api/jwt/logout"
@@ -222,6 +232,36 @@ def remedy_error_text(body, reason=""):
     return "; ".join(messages) or body.strip() or reason
 
 
+def proxy_url_with_login(proxy_url=None, user=None, password=None):
+    """
+    PROXY_URL with PROXY_USER / PROXY_PASSWORD added as
+    http://user:password@host:port, prompting for the password when
+    only the user is set.
+    """
+
+    proxy_url = (PROXY_URL if proxy_url is None else proxy_url).strip()
+    user = PROXY_USER if user is None else user
+    password = PROXY_PASSWORD if password is None else password
+
+    if not user or not proxy_url or proxy_url.lower() == "none":
+        return proxy_url
+
+    if not password:
+        password = getpass.getpass("Proxy password for {}: ".format(user))
+
+    scheme, sep, rest = proxy_url.partition("://")
+    if not sep:
+        scheme, rest = "http", proxy_url
+    rest = rest.rsplit("@", 1)[-1]   # drop any login already in the URL
+
+    return "{}://{}:{}@{}".format(
+        scheme,
+        urllib.parse.quote(user, safe=""),
+        urllib.parse.quote(password, safe=""),
+        rest,
+    )
+
+
 # ============================================================
 # REMEDY CLIENT
 # ============================================================
@@ -290,7 +330,14 @@ class RemedyClient:
             body = exc.read().decode("utf-8", "replace")
             return exc.code, body or exc.reason
         except (urllib.error.URLError, OSError) as exc:
-            reason = getattr(exc, "reason", exc)
+            reason = str(getattr(exc, "reason", exc))
+            if "407" in reason:
+                reason += (
+                    ". The proxy needs a login: set REMEDY_PROXY_USER (and "
+                    "REMEDY_PROXY_PASSWORD, or type it when asked). If "
+                    "Remedy is on the internal network, try "
+                    "REMEDY_PROXY=none to skip the proxy."
+                )
             raise RemedyError(
                 "Cannot reach Remedy at {}: {}".format(self.base_url, reason)
             )
@@ -665,7 +712,7 @@ def main():
     try:
         with RemedyClient(
             REMEDY_URL, REMEDY_USERNAME, password, VERIFY_TLS, CA_BUNDLE,
-            PROXY_URL,
+            proxy_url_with_login(),
         ) as client:
             results = client.get_incident_statuses(incident_ids)
     except RemedyError as exc:
